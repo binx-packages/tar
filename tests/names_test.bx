@@ -3,6 +3,7 @@
 */
 
 import tar
+import tests.helping.{binary}
 
 private fn link(name: String, target: String) -> Bool {
   tar.Entry(name, kind: tar.Link, target: target).stays_inside()
@@ -53,6 +54,15 @@ fn test_the_other_kinds() {
   assert(not tar.Entry("a", kind: tar.HardLink, target: "/etc/passwd").stays_inside())
   assert(tar.Entry("a").stays_inside())
   assert(tar.Entry("a", kind: tar.Folder).stays_inside())
+}
+
+fn test_why_not() {
+  assert_eq(tar.Entry("a/b").problem(), "")
+  assert_eq(tar.Entry("a", kind: tar.Link, target: "b").problem(), "")
+  assert_eq(tar.Entry("a", kind: tar.Link, target: "/b").problem(), "it's a link that leaves the folder")
+  assert(tar.Entry("../a").problem().contains(".."))
+  let odd = tar.Entry("").with_raw("./a//".to_bytes() + binary([255]))
+  assert_eq(odd.raw_place() ?? "".to_bytes(), "a/".to_bytes() + binary([255]))
 }
 
 fn test_permissions() -> ! {

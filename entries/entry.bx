@@ -180,6 +180,21 @@ type Entry {
     names.place(self.name)
   }
 
+  // The same as bytes, for a name that may not be UTF-8.
+  fn raw_place(self) -> Bytes? {
+    names.clean(self.raw())
+  }
+
+  // Why it can't be put into a folder, for its name or for where it leads: "" when
+  // it can.
+  fn problem(self) -> String {
+    let own = names.problem(self.raw())
+    if own != "" {
+      return own
+    }
+    self.stays_inside() ? "" : "it's a link that leaves the folder"
+  }
+
   // Whether a link stays inside the folder that the archive is put into.
   fn stays_inside(self) -> Bool {
     match self.kind {

@@ -78,6 +78,7 @@ for e in archive.entries {
 |---|---|
 | `e.place()` | The path inside a folder, made simple: `./a//b` is `a/b`, and `""` is the folder itself. `none` for a name that is empty, starts with `/`, has `..` in it or a 0 byte |
 | `e.stays_inside()` | For a link: whether it leads to something in the same folder. For the others: `true` |
+| `e.problem()` | Why it can't go into a folder, for its name or for where it leads: `""` when it can |
 
 A link may go up only at its start, and only as far as it's deep in the archive: `../logo.png` is fine at `photos/a`, and `../../x` isn't. `b/../x` is refused, because where it leads depends on whether `b` is a link itself.
 
@@ -225,7 +226,7 @@ And what a read one has: `format`, `at` and `data_at` (where its header and its 
 |---|---|
 | `e.is_file()`, `e.is_folder()` | |
 | `e.permissions()` | `"644"` |
-| `e.place()`, `e.stays_inside()` | See [archives of strangers](#archives-of-strangers) |
+| `e.place()`, `e.raw_place()` (as bytes), `e.stays_inside()`, `e.problem()` | See [archives of strangers](#archives-of-strangers) |
 | `e.record(key)` | What PAX says under this key, or `none` |
 | `e.attributes()` | The attributes that a disk keeps beside a file (`user.comment`) |
 | `e.raw()`, `e.raw_target()` | The names as bytes. A name that isn't UTF-8 has `�` in `name` |
