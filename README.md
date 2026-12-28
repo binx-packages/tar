@@ -30,7 +30,6 @@ let bytes = w.finish()
 binx add github.com/binx-packages/tar
 ```
 
-It needs a BinX with private fields.
 
 ## Contents
 
