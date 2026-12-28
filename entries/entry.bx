@@ -1,0 +1,205 @@
+/*
+  entry: one thing in an archive: a file, a folder, a link.
+
+  The same type is read from an archive and given to a writer:
+
+    tar.Entry("bin/sync.sh", mode: tar.mode("755"), changed: time.now())
+*/
+
+import entries.names
+import time
+
+enum Kind {
+  File = "file"
+  Folder = "folder"
+  Link = "link"          // a symbolic link: `target` is the path that is written in it
+  HardLink = "hard-link" // a second name for the file `target` of the same archive
+  CharDevice = "char-device"
+  BlockDevice = "block-device"
+  Pipe = "pipe"
+  Other = "other" // what this package doesn't know: `flag` says which
+}
+
+// How the archive says it. All of them are read, whatever is asked for.
+enum Format {
+  Auto = "auto"   // the simplest that has room for all that is said
+  V7 = "v7"       // of 1979: names up to 99 bytes, no names of users
+  Ustar = "ustar" // of 1988: names up to 255 bytes, files up to 8 GB
+  Pax = "pax"     // of 2001: anything, of any size
+  Gnu = "gnu"     // GNU's own: long names, large files, files with holes
+  Star = "star"   // of the program star: only read
+}
+
+// Something more that a PAX archive says of an entry, or of all of them.
+type Record {
+  key: String
+  value: Bytes
+
+  fn text(self) -> String {
+    self.value.to_string_lossy()
+  }
+}
+
+// A part of a file with holes: what isn't in any part is zeros.
+type Part {
+  at: Int
+  size: Int
+}
+
+// Before 1970-01-01 or after it, as time.Time has it.
+let START = time.Time(0, 0, none)
+
+type Entry {
+  // "photos/laval.jpg". A folder's ends without a `/`. When it isn't UTF-8, it has �
+  // in it, and `raw()` has the real one.
+  name: String
+  kind: Kind = File
+
+  // In bytes, once it is read out. -1, only for a writer: not known yet.
+  size: Int = -1
+
+  // The permissions, as a number: `permissions()` is easier to read. -1, only for a
+  // writer: 644 for a file, 755 for a folder.
+  mode: Int = -1
+
+  changed: time.Time = START
+  target: String = "" // where a link leads
+  owner: Int = 0
+  group: Int = 0
+  owner_name: String = ""
+  group_name: String = ""
+  read_at: time.Time? = none
+  status_changed: time.Time? = none
+  major: Int = 0 // of a device
+  minor: Int = 0
+
+  // PAX's own: attributes, comments. Those with a field above are in both.
+  records: List[Record] = []
+
+  // The parts of a file with holes, in order; none for an ordinary file.
+  parts: List[Part]? = none
+
+  format: Format = Auto
+  flag: Int = 0 // the letter in the archive that says the kind
+
+  // Where its first header is in the archive, and where its contents start.
+  at: Int = 0
+  data_at: Int = 0
+
+  // How many bytes the archive has of it: fewer than `size` for a file with holes.
+  stored: Int = 0
+
+  private name_bytes: Bytes? = none
+  private target_bytes: Bytes? = none
+
+  fn is_file(self) -> Bool {
+    self.kind == File
+  }
+
+  fn is_folder(self) -> Bool {
+    self.kind == Folder
+  }
+
+  // "644", or "4755" when there is a fourth digit.
+  fn permissions(self) -> String {
+    let m = self.mode
+    let last = "{m >> 6 & 7}{m >> 3 & 7}{m & 7}"
+    m >> 9 & 7 == 0 ? last : "{m >> 9 & 7}{last}"
+  }
+
+  // The name as the archive has it, UTF-8 or not.
+  fn raw(self) -> Bytes {
+    self.name_bytes ?? self.name.to_bytes()
+  }
+
+  fn raw_target(self) -> Bytes {
+    self.target_bytes ?? self.target.to_bytes()
+  }
+
+  // The same entry under a name that may not be UTF-8.
+  fn with_raw(self, name: Bytes) -> Entry {
+    var e = self
+    e.set_raw(name)
+    e
+  }
+
+  fn with_raw_target(self, target: Bytes) -> Entry {
+    var e = self
+    e.set_raw_target(target)
+    e
+  }
+
+  var fn set_raw(self, name: Bytes) {
+    match name.to_string() {
+      some(text) -> {
+        self.name = text
+        self.name_bytes = none
+      }
+      none -> {
+        self.name = name.to_string_lossy()
+        self.name_bytes = name
+      }
+    }
+  }
+
+  var fn set_raw_target(self, target: Bytes) {
+    match target.to_string() {
+      some(text) -> {
+        self.target = text
+        self.target_bytes = none
+      }
+      none -> {
+        self.target = target.to_string_lossy()
+        self.target_bytes = target
+      }
+    }
+  }
+
+  // What PAX says under this key; the last one, when it's there twice.
+  fn record(self, key: String) -> String? {
+    match find(self.records, key) {
+      some(r) -> r.text()
+      none -> none
+    }
+  }
+
+  // The attributes that a disk keeps beside a file, by their names: "user.comment".
+  fn attributes(self) -> List[Record] {
+    var out: List[Record] = []
+    for r in self.records {
+      if r.key.starts_with(ATTRIBUTE) {
+        out.push(Record(r.key.slice(ATTRIBUTE.len(), r.key.len()), r.value))
+      }
+    }
+    out
+  }
+
+  // Where it belongs inside a folder: "a/./b//c" is "a/b/c", and the archive's own
+  // folder is "". None when it would be outside: `/etc/passwd`, `../x`.
+  fn place(self) -> String? {
+    names.place(self.name)
+  }
+
+  // Whether a link stays inside the folder that the archive is put into.
+  fn stays_inside(self) -> Bool {
+    match self.kind {
+      Link -> names.link_stays(self.raw(), self.raw_target())
+      HardLink -> names.problem(self.raw_target()) == ""
+      _ -> true
+    }
+  }
+}
+
+let ATTRIBUTE = "SCHILY.xattr."
+
+// The last record with this key.
+fn find(records: List[Record], key: String) -> Record? {
+  var i = records.len() - 1
+  while i >= 0 {
+    if records[i].key == key {
+      return records[i]
+    }
+    i -= 1
+  }
+  none
+}

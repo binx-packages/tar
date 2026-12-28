@@ -1,0 +1,181 @@
+/*
+  archive: a whole archive in memory.
+
+    let archive = tar.open(data)
+    for e in archive.entries {
+      print("{e.name} {e.size}")
+    }
+    let text = archive.read_text("config/app.json")
+*/
+
+import blocks.numbers
+import entries.entry.{Entry, Record}
+import gzip
+import reading.look.{Globals, Window}
+import reading.settings.{Reading}
+
+type Archive {
+  entries: List[Entry]
+
+  // What PAX says of all of them, like the comment of `git archive`.
+  globals: List[Record]
+  private data: Bytes
+  private how: Reading
+
+  // The entry with this name. When there are several, the last one: that's the one
+  // that stays when an archive is put on a disk.
+  fn find(self, name: String) -> Entry? {
+    var i = self.entries.len() - 1
+    while i >= 0 {
+      if self.entries[i].name == name {
+        return self.entries[i]
+      }
+      i -= 1
+    }
+    none
+  }
+
+  // All of them by their names, for many questions: `find` looks at one after the
+  // other.
+  fn by_name(self) -> Map[String, Entry] {
+    var out: Map[String, Entry] = {}
+    for e in self.entries {
+      out[e.name] = e
+    }
+    out
+  }
+
+  // The contents of the file with this name. A hard link gives those of its file.
+  fn read(self, name: String) -> Bytes! {
+    let e = self.need(name)
+    if e.kind != entry.HardLink {
+      return self.contents(e)
+    }
+    let real = self.need(e.target)
+    if real.kind != entry.File {
+      return Invalid("\"{name}\" is another name for \"{e.target}\", which isn't a file")
+    }
+    self.contents(real)
+  }
+
+  fn read_text(self, name: String) -> String! {
+    match self.read(name).to_string() {
+      some(text) -> text
+      none -> Invalid("\"{name}\" isn't text (UTF-8): `read` gives its bytes")
+    }
+  }
+
+  private fn need(self, name: String) -> Entry! {
+    match self.find(name) {
+      some(e) -> e
+      none -> NotFound("\"{name}\" isn't in the archive")
+    }
+  }
+
+  // The contents of one of `entries`: empty for a folder or a link.
+  fn contents(self, e: Entry) -> Bytes! {
+    if e.data_at < 0 or e.stored < 0 or e.stored > self.data.len() - e.data_at {
+      return Invalid("\"{e.name}\" isn't an entry of this archive")
+    }
+    let stored = self.data.slice(e.data_at, e.data_at + e.stored)
+    match e.parts {
+      some(parts) -> filled(stored, parts, e, self.how)
+      none -> stored
+    }
+  }
+}
+
+// The file with its holes, which are zeros.
+private fn filled(stored: Bytes, parts: List[entry.Part], e: Entry, how: Reading) -> Bytes! {
+  if settings.over(e.size, how.memory) {
+    return settings.too_much("memory", "\"{e.name}\" has {e.size} bytes, most of them holes", how.memory)
+  }
+  var out: List[Byte] = []
+  var from = 0
+  for p in parts {
+    if p.at < out.len() or p.size < 0 or from + p.size > stored.len() {
+      return Invalid("\"{e.name}\" isn't an entry of this archive")
+    }
+    out.append(zeros(p.at - out.len()))
+    out.append(stored.slice(from, from + p.size))
+    from += p.size
+  }
+  out.append(zeros(e.size - out.len()))
+  out.to_bytes()
+}
+
+fn zeros(count: Int) -> Bytes {
+  let out: List[Byte] = List.filled(count > 0 ? count : 0, 0)
+  out.to_bytes()
+}
+
+// ================================================================ opening
+
+// The archive in these bytes, as they are or packed with gzip.
+fn open(packed: Bytes, how: Reading) -> Archive! {
+  let data = unpacked(packed, how)
+  var entries: List[Entry] = []
+  var globals = Globals()
+  var total = 0
+  var at = 0
+  while true {
+    let found = look.next(Window(data, at, 0, true), globals, how)
+    if found.end {
+      break
+    }
+    at = found.next
+    match found.entry {
+      some(e) -> {
+        total += e.size
+        entries.push(e)
+        counted(entries.len(), total, how)
+        if e.stored > data.len() - at {
+          return Invalid("the archive is cut short: \"{e.name}\" ends after it")
+        }
+        at += e.stored
+        at = ended(at, data.len())
+      }
+      none -> globals = found.globals
+    }
+  }
+  Archive(entries, globals.all, data, how)
+}
+
+// After the contents, up to the next block: the last one may be missing.
+private fn ended(at: Int, size: Int) -> Int {
+  let next = at + numbers.padding(at)
+  next < size ? next : size
+}
+
+// Whether so many entries, and so many bytes in them, are allowed.
+fn counted(entries: Int, total: Int, how: Reading) -> ! {
+  if settings.over(entries, how.entries) {
+    return settings.too_much("entries", "the archive has more than {how.entries} entries", how.entries)
+  }
+  if settings.over(total, how.total_size) {
+    return settings.too_much("total_size", "the files in the archive have more than {how.total_size} bytes", how.total_size)
+  }
+}
+
+private fn unpacked(data: Bytes, how: Reading) -> Bytes! {
+  let program = settings.packed_with(data)
+  if program == "" {
+    return data
+  }
+  if program != "gzip" {
+    return packed(program)
+  }
+  if how.memory == 0 {
+    return gzip.decompress(data)
+  }
+  gzip.decompress_up_to(data, how.memory) catch e {
+    if e.fields.has("too_large") {
+      return settings.too_much("memory", "the archive is larger than {how.memory} bytes when it's unpacked", how.memory)
+    }
+    return e
+  }
+}
+
+fn packed(program: String) -> Bytes! {
+  Invalid("it's packed with {program}: unpack it first, and give what comes out")
+}

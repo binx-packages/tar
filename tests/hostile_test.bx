@@ -1,0 +1,337 @@
+/*
+  Archives of strangers: damaged, cut, too large, or made to take all the memory.
+  Each is refused with a reason, and none stops the program.
+*/
+
+import fs
+import process
+import reading.settings
+import tar
+import tests.helping.{dice, ending, one, patched, pieces, record, summed, why}
+
+// Why an archive isn't read. It must be the same all at once and in pieces.
+private fn refused(data: Bytes, how: tar.Reading) -> String {
+  let whole = why(tar.open_with(data, how))
+  let streamed = why(walk(data, 600, how))
+  assert((whole == "") == (streamed == ""), "open: {whole}\nstream: {streamed}")
+  whole
+}
+
+private fn walk(data: Bytes, size: Int, how: tar.Reading) -> Int! {
+  var r = tar.stream_with(pieces(data, size), how)
+  var sum = 0
+  while true {
+    r = r.next()
+    let e = match r.entry {
+      some(e) -> e
+      none -> return sum
+    }
+    if e.size < 1_000_000 {
+      r = r.rest()
+    }
+    sum += 1
+  }
+}
+
+private fn expect(data: Bytes, part: String) {
+  let message = refused(data, tar.Reading())
+  assert(message.contains(part), "{message}, not {part}")
+}
+
+// With a size of -1.
+private fn damaged(data: List[Byte]) -> List[Byte] {
+  var b = data
+  for i in 124..136 {
+    b[i] = 255
+  }
+  b
+}
+
+fn test_damaged_headers() {
+  let good = one("0", "a", "text") + ending()
+  assert_eq(refused(good, tar.Reading()), "")
+
+  var broken = good.to_list()
+  broken[5] = 1
+  expect(broken.to_bytes(), "its sum is wrong")
+  for at in [100, 108, 116, 124, 136, 329, 337] {
+    expect(patched(good, 0, at, "9x"), "a number in it isn't one")
+  }
+
+  // Under 0, and more than any disk has.
+  expect(summed(damaged(good.to_list()), 0).to_bytes(), "a size of -1")
+  var large = good.to_list()
+  for i in 124..136 {
+    large[i] = i == 124 ? 128 : i == 129 ? 127 : 0
+  }
+  expect(summed(large, 0).to_bytes(), "a size of")
+  large[126] = 127
+  expect(summed(large, 0).to_bytes(), "a number in it isn't one")
+
+  expect(good.slice(0, 300), "cut short")
+  expect(good.slice(0, 514), "cut short: \"a\"")
+  let empty = ending().slice(0, 512)
+  expect(empty + good, "one empty block")
+  expect(one("x", "x", record("a", "b")) + ending(), "before the entry it was talking about")
+  expect(one("x", "x", record("a", "b")).slice(0, 600), "cut short")
+  let long = one("L", "x", "name\0").to_list()
+  expect(summed(damaged(long), 0).to_bytes() + good, "a size of -1")
+  expect(one("x", "x", record("a", "b")) + one("g", "g", record("a", "b")) + good, "between an entry and its name")
+  expect(patched(one("0", "a", "text"), 0, 0, "a/") + ending(), "a folder with 4 bytes")
+}
+
+fn test_damaged_records() {
+  let end = one("0", "a", "") + ending()
+  for text in [
+    "5",
+    "99 a=b\n",
+    "x a=b\n",
+    " a=b\n",
+    "7 a=b\n",
+    "6 a=bx",
+    "6 abc\n",
+    "5 =b\n",
+    "99999999999999999999999 a=b\n",
+    record("path", "a\0b"),
+    record("a\0", "b"),
+    record("size", "x"),
+    record("size", "-"),
+    record("uid", "99999999999999999999"),
+    record("mtime", "x"),
+    record("mtime", "1.x")
+  ] {
+    let message = refused(one("x", "x", text) + end, tar.Reading())
+    assert(message.contains("PAX"), "{text}: {message}")
+  }
+  expect(one("x", "x", record("size", "-5")) + end, "a size of -5")
+}
+
+fn test_long_names_and_last_ones() -> ! {
+  let archive = tar.open(
+    one("L", "x", "long\0junk") + one("K", "x", "first\0") + one("K", "x", "target\0") + one("2", "a", "") + ending()
+  )
+  assert_eq(archive.entries[0].name, "long")
+  assert_eq(archive.entries[0].target, "target")
+  assert_eq(archive.entries[0].at, 0)
+
+  let empty = tar.open(one("x", "x", record("path", "")) + one("0", "a//", "") + ending())
+  assert_eq(empty.entries[0].name, "a")
+  assert(empty.entries[0].is_folder())
+}
+
+// ================================================================ limits
+
+fn test_each_limit() -> ! {
+  var w = tar.writer()
+  for i in 0..10 {
+    w.add_text("file{i}", "x".repeat(1_000))
+  }
+  let data = w.finish()
+  for pair in [
+    [refused(data, tar.Reading(entries: 9)), "Raise `entries`"],
+    [refused(data, tar.Reading(entry_size: 999 * tar.KB / 1_024)), "Raise `entry_size`"],
+    [refused(data, tar.Reading(total_size: 9_999)), "Raise `total_size`"],
+    [refused(data, tar.Reading(name_size: 4)), "Raise `name_size`"],
+    [refused(one("L", "x", "n".repeat(5_000)) + data, tar.Reading()), "Raise `name_size`"],
+    [refused(one("L", "x", "n".repeat(5_000)) + data, tar.Reading(header_size: 4_000)), "Raise `header_size`"],
+    [refused(data, tar.Reading(entries: 10, entry_size: 1_000, total_size: 10_000, name_size: 5)), ""]
+  ] {
+    assert(pair[0].contains(pair[1]), pair[0])
+    assert(pair[1] != "" or pair[0] == "")
+  }
+  match tar.open_with(data, tar.Reading(entries: 9)) {
+    ok(_) -> panic("read")
+    err(e) -> assert_eq(e.fields["limit"] ?? "", "entries")
+  }
+}
+
+fn test_a_small_archive_that_becomes_a_large_one() -> ! {
+  // Of gzip.
+  var w = tar.writer_with(tar.Writing(gzip: true))
+  w.add_text("zeros", "\0".repeat(3_000_000))
+  let packed = w.finish()
+  assert(packed.len() < 10_000)
+  assert(why(tar.open_with(packed, tar.Reading(memory: 1_000_000))).contains("Raise `memory`"))
+  assert_eq(tar.open_with(packed, tar.Reading(memory: 0)).entries.len(), 1)
+  assert_eq(tar.open(packed).entries.len(), 1)
+
+  // Of holes: a header of 1 KB says that there is 1 GB.
+  var disk = tar.writer()
+  disk.start(tar.Entry("disk", size: tar.GB, parts: []))
+  let data = disk.finish()
+  assert(data.len() < 10_000)
+  let archive = tar.open(data)
+  assert(why(archive.read("disk")).contains("Raise `memory`"))
+  let r = tar.stream(pieces(data, 1_000)).next()
+  assert(why(r.rest()).contains("Raise `memory`"))
+  assert_eq(r.read(100).part.len(), 100)
+}
+
+fn test_what_says_too_much_before_an_entry() {
+  var many: List[Byte] = []
+  for _i in 0..101 {
+    many.append(one("x", "x", record("a", "b")))
+  }
+  many.append(one("0", "a", "x"))
+  many.append(ending())
+  expect(many.to_bytes(), "more than 100 headers")
+
+  // What is said of all entries is counted together.
+  var globals: List[Byte] = []
+  for _i in 0..30 {
+    globals.append(one("g", "x", record("comment", "c".repeat(50_000))))
+  }
+  globals.append(ending())
+  expect(globals.to_bytes(), "Raise `header_size`")
+}
+
+// ================================================================ holes
+
+private fn sparse(major: String, minor: String, more: String, contents: String) -> Bytes {
+  let version = record("GNU.sparse.major", major) + record("GNU.sparse.minor", minor)
+  one("x", "x", version + more) + one("0", "a", contents) + ending()
+}
+
+fn test_lists_of_parts_that_make_no_sense() -> ! {
+  let size = record("GNU.sparse.realsize", "2000")
+  for text in [
+    "1\n",
+    "x\n",
+    "-1\n",
+    "999999\n",
+    "1\n0\n",
+    "2\n0\n512\n0\n512\n",
+    "1\n0\n5000\n",
+    "1\n9223372036854775807\n512\n"
+  ] {
+    let body = text + "\0".repeat(512 - text.len()) + "x".repeat(512)
+    expect(sparse("1", "0", size, body), "is damaged")
+  }
+  expect(sparse("1", "0", size, "1\n0\n512\n"), "doesn't end")
+
+  // It starts, and the archive ends.
+  let cut = sparse("1", "0", size, "1\n0\n" + "9".repeat(5_000))
+  expect(cut.slice(0, 2_000), "cut short")
+
+  let odd = record("GNU.sparse.numblocks", "1")
+  for more in [
+    odd + record("GNU.sparse.offset", "0") + record("GNU.sparse.offset", "0"),
+    odd + record("GNU.sparse.numbytes", "0"),
+    record("GNU.sparse.numblocks", "9223372036854775807") + record("GNU.sparse.map", "0,4"),
+    odd + record("GNU.sparse.map", "0,1,2,3"),
+    odd + record("GNU.sparse.map", "0,-1"),
+    record("GNU.sparse.map", "0,4"),
+    odd + record("GNU.sparse.map", "0,3") + record("GNU.sparse.size", "10"),
+    odd + record("GNU.sparse.map", "0,4") + record("GNU.sparse.size", "-1")
+  ] {
+    expect(sparse("0", "1", more, "text"), "parts of the file")
+  }
+
+  // Ways that nobody knows are an ordinary file, as other programs take them.
+  assert_eq(tar.open(sparse("3", "7", "", "text")).read_text("a"), "text")
+  assert_eq(tar.open(sparse("0", "", odd + record("GNU.sparse.map", "0,4"), "text")).read_text("a"), "text")
+  let quiet = one("x", "x", odd + record("GNU.sparse.map", "0,4") + record("GNU.sparse.name", ""))
+  assert_eq(tar.open(quiet + one("0", "a", "text") + ending()).read_text("a"), "text")
+}
+
+fn test_a_list_of_parts_without_an_end() -> ! {
+  // Of GNU: each block says that there is one more.
+  var w = tar.writer_with(tar.Writing(format: tar.Gnu))
+  w.start(tar.Entry("disk", size: 1_024, parts: []))
+  var b = w.finish().slice(0, 512).to_list()
+  b[482] = 1
+  var data = summed(b, 0)
+  var more: List[Byte] = List.filled(512, 0)
+  more[504] = 1
+  for _i in 0..3_000 {
+    data.append(more.to_bytes())
+  }
+  expect(data.to_bytes(), "Raise `header_size`")
+  let short = data.to_bytes().slice(0, 5_120)
+  expect(short, "cut short")
+
+  // The same letter, from the program star.
+  expect(one("S", "a", "x") + ending(), "only the program star knows")
+}
+
+// ================================================================ random damage
+
+// The same damage again: binx test tests/hostile_test.bx --seed 7
+fn test_random_damage_never_stops_the_program() -> ! {
+  var archives: List[Bytes] = []
+  for name in fs.list("tests/data/archives") {
+    if name.ends_with(".tar") {
+      archives.push(fs.read_bytes("tests/data/archives/{name}"))
+    }
+  }
+  assert(archives.len() > 30)
+  let how = tar.Reading(entry_size: 0, total_size: 0, memory: tar.MB)
+  var read = 0
+  for turn in 0..6_000 {
+    var data = archives[dice(0, archives.len() - 1)].to_list()
+    if data.len() > 20_000 {
+      data = data.slice(0, 20_000)
+    }
+    let header = dice(0, data.len() / 512 - 1) * 512
+    for _i in 0..dice(1, 6) {
+      let at = dice(0, 2) == 0 ? dice(0, data.len() - 1) : header + dice(0, 511)
+      data[at] = dice(0, 3) == 0 ? dice(0, 255) : dice(47, 57)
+    }
+    if turn % 8 != 0 {
+      data = summed(data, header)
+    }
+    if turn % 10 == 0 {
+      data = data.slice(0, dice(0, data.len()))
+    }
+    let bytes = data.to_bytes()
+
+    // Both ways of reading find the same.
+    let size = dice(1, 3_000)
+    let streamed = names(bytes, size, how)
+    match tar.open_with(bytes, how) {
+      ok(archive) -> {
+        read += 1
+        var list = ""
+        for e in archive.entries {
+          list = list + "{e.name}|{e.size}\n"
+          let _ = archive.contents(e) catch _ { "".to_bytes() }
+        }
+        assert_eq(streamed, list)
+      }
+      err(_) -> assert(streamed.ends_with("error"), streamed)
+    }
+  }
+  assert(read > 500)
+}
+
+private fn names(data: Bytes, size: Int, how: tar.Reading) -> String {
+  var r = tar.stream_with(pieces(data, size), how)
+  var list = ""
+  while true {
+    r = r.next() catch _ {
+      return list + "error"
+    }
+    match r.entry {
+      some(e) -> {
+        list = list + "{e.name}|{e.size}\n"
+        if e.size < 10_000 and e.size % 3 == 0 {
+          r = r.rest() catch _ {
+            return list + "error"
+          }
+        }
+      }
+      none -> return list
+    }
+  }
+}
+
+fn test_a_failure_always_has_a_reason() {
+  match process.wait(spawn no_reason()) {
+    Crashed(message) -> assert(message.contains("without a reason"), message)
+    _ -> assert(false)
+  }
+}
+
+private fn no_reason() {
+  let _ = settings.as_error(1)
+}

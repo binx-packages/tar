@@ -1,0 +1,9 @@
+{
+  "name": "tar_bench",
+  "dependencies": {
+    "tar": ".."
+  },
+  "permissions": {
+    "tar": []
+  }
+}

@@ -1,0 +1,93 @@
+/*
+  tar: archives of files and folders, for BinX.
+
+    import tar
+
+    // Reading one that is in memory, packed with gzip or not
+    let archive = tar.open(data)
+    for e in archive.entries {
+      print("{e.name} {e.size}")
+    }
+    let text = archive.read_text("config/app.json")
+
+    // Writing one
+    var w = tar.writer()
+    w.add_text("orders/laval.csv", "id,total\n1,14.37\n")
+    let bytes = w.finish()
+
+  It needs no permission, because it never touches a disk: the package tarball puts
+  archives into folders and folders into archives, with all that takes to be safe.
+
+  This file is the door. What an entry is, is in entries/; the 512 bytes of a header
+  in blocks/; reading/ and writing/ do what they say.
+*/
+
+export entries.entry.{Entry, Format, Kind, Part, Record}
+export reading.archive.{Archive}
+export reading.reader.{Reader}
+export reading.settings.{GB, KB, MB, Reading}
+export writing.writer.{Writer, Writing}
+
+// ================================================================ reading
+
+// The archive in these bytes, a .tar or a .tar.gz.
+fn open(data: Bytes) -> Archive! {
+  archive.open(data, Reading())
+}
+
+// With other limits.
+fn open_with(data: Bytes, how: Reading) -> Archive! {
+  archive.open(data, how)
+}
+
+// An archive of any size, one entry after the other. `source` gives its next bytes,
+// up to a number of them, and none at the end: `file.read_block`, for example. It
+// isn't packed: `fs.open` unpacks gzip by itself.
+fn stream(source: fn(Int) -> Bytes?!) -> Reader {
+  reader.stream(source, Reading())
+}
+
+fn stream_with(source: fn(Int) -> Bytes?!, how: Reading) -> Reader {
+  reader.stream(source, how)
+}
+
+// ================================================================ writing
+
+// Makes an archive in memory: `finish` gives it.
+fn writer() -> Writer {
+  writer.writer(Writing(), none)
+}
+
+// tar.writer_with(tar.Writing(gzip: true)) makes a .tar.gz.
+fn writer_with(how: Writing) -> Writer {
+  writer.writer(how, none)
+}
+
+// Makes an archive that goes somewhere while it's made: `file.write_block`, for
+// example. `close` ends it.
+fn writer_to(sink: fn(Bytes) -> !) -> Writer {
+  writer.writer(Writing(), sink)
+}
+
+fn writer_to_with(sink: fn(Bytes) -> !, how: Writing) -> Writer {
+  writer.writer(how, sink)
+}
+
+// ================================================================ permissions
+
+// The number that these permissions are, as `chmod` takes them: tar.mode("755").
+fn mode(text: String) -> Int! {
+  var out = 0
+  for i in 0..text.len() {
+    let digit = text.byte(i) - 48
+    if digit < 0 or digit > 7 {
+      out = 4_096
+      break
+    }
+    out = out << 3 | digit
+  }
+  if text.len() < 3 or text.len() > 4 or out > 4_095 {
+    return Invalid("\"{text}\" isn't a permission: write \"644\" or \"4755\"")
+  }
+  out
+}

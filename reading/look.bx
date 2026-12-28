@@ -1,0 +1,357 @@
+/*
+  look: what comes next in an archive, from the bytes that are there.
+
+  Before an entry there can be others that only say something about it: its long
+  name, its attributes. `look` reads them all and gives the entry; when there aren't
+  enough bytes, it gives how many it takes. So the same code reads an archive that is
+  in memory, and one that comes in pieces.
+*/
+
+import blocks.header
+import blocks.numbers
+import blocks.records
+import entries.entry.{Entry, Record}
+import reading.holes.{Holes}
+import reading.settings.{Reading}
+
+// The bytes that are there. `start`: where in the archive the first of them is.
+type Window {
+  data: Bytes
+  at: Int
+  start: Int
+  ended: Bool // no more will come
+}
+
+type Look {
+  need: Int = 0 // this many bytes from `at` are needed; 0: something was found
+  entry: Entry? = none
+  end: Bool = false // of the archive
+  next: Int = 0     // where to go on: at the entry's contents, or after what was found
+
+  globals: Globals = Globals()
+}
+
+// What an archive says of all entries that come.
+type Globals {
+  all: List[Record] = []
+  size: Int = 0 // of all of them, in bytes
+
+  // The last of each that this package knows. They are given to every entry, so
+  // there may not be a million of them.
+  known: List[Record] = []
+}
+
+// What goes before the next entry.
+private type Before {
+  records: List[Record] = []
+  name: Bytes? = none
+  target: Bytes? = none
+}
+
+// Programs write three at most. When the bytes come a few at a time, each one makes
+// `next` start again.
+let MOST_BEFORE = 100
+
+fn next(w: Window, globals: Globals, how: Reading) -> Look! {
+  let b = w.data
+  var at = w.at
+  var before = Before()
+  var said_so_far = 0
+  while true {
+    let place = w.start + at
+    if at + numbers.BLOCK > b.len() {
+      if not w.ended {
+        return Look(need: at + numbers.BLOCK - w.at)
+      }
+      if at == b.len() and at == w.at {
+        return Look(end: true, next: at)
+      }
+      return cut(place)
+    }
+    if numbers.is_empty(b, at) {
+      if at != w.at {
+        return Invalid("the archive ends at byte {place}, before the entry it was talking about")
+      }
+      return after_empty(w, how)
+    }
+    if not header.is_whole(b, at) {
+      return Invalid("the header at byte {place} is damaged: its sum is wrong")
+    }
+    var e = header.read(b, at) catch e {
+      return Invalid("the header at byte {place} is damaged: {e.message}")
+    }
+    let from = at + numbers.BLOCK
+    match e.flag {
+      120, 103, 76, 75 -> {
+        // One that says something of others.
+        if e.size < 0 or e.size > numbers.TOO_LARGE {
+          return Invalid("the header at byte {place} is damaged: a size of {e.size}")
+        }
+        said_so_far += 1
+        if said_so_far > MOST_BEFORE {
+          return Invalid("more than {MOST_BEFORE} headers before the entry at byte {place}, all about it")
+        }
+        let used = from + e.size - w.at
+        if settings.over(used, how.header_size) or settings.over(globals.size + e.size, how.header_size) {
+          return settings.too_much("header_size", "too much is said before the entry at byte {place}", how.header_size)
+        }
+        let end = from + e.size
+        at = end + numbers.padding(e.size)
+        if at > b.len() {
+          if not w.ended {
+            return Look(need: at - w.at)
+          }
+          return cut(place)
+        }
+        if e.flag == header.PAX_ALL {
+          if place != w.start + w.at {
+            return Invalid("what is said of all entries, at byte {place}, is between an entry and its name")
+          }
+          return Look(next: at, globals: with_globals(globals, said(b, from, end, place), e.size))
+        }
+        if e.flag == header.PAX_NEXT {
+          before.records = said(b, from, end, place)
+        } else {
+          let text = b.slice(from, numbers.text_end(b, from, e.size))
+          if e.flag == header.LONG_NAME {
+            before.name = text
+          } else {
+            before.target = text
+          }
+        }
+      }
+      _ -> {
+        if at == w.at and globals.known.len() == 0 and e.flag != header.HOLES and e.size >= 0 and e.size <= numbers.TOO_LARGE {
+          // Nearly all of them: the header says everything.
+          e.at = place
+          e.data_at = place + numbers.BLOCK
+          e.stored = header.has_contents(e.flag) ? e.size : 0
+          if e.name.ends_with("/") or e.stored != e.size {
+            e = finished(e) catch e {
+              return Invalid("the entry at byte {place} is damaged: {e.message}")
+            }
+          }
+          limited(e, how)
+          return Look(entry: e, next: from)
+        }
+        return found(w, e, at, before, globals.known, how) catch e {
+          if e.fields.has("limit") {
+            return e
+          }
+          return Invalid("the entry at byte {place} is damaged: {e.message}")
+        }
+      }
+    }
+  }
+}
+
+private fn said(b: Bytes, from: Int, to: Int, place: Int) -> List[Record]! {
+  records.read(b, from, to) catch e {
+    return Invalid("the header at byte {place} is damaged: {e.message}")
+  }
+}
+
+private fn cut(place: Int) -> Look! {
+  Invalid("the archive is cut short: it ends in the header at byte {place}")
+}
+
+// Two empty blocks end an archive. Some programs write one, or none.
+private fn after_empty(w: Window, how: Reading) -> Look! {
+  let next = w.at + numbers.BLOCK
+  if how.joined {
+    return Look(next: next)
+  }
+  if next + numbers.BLOCK > w.data.len() {
+    return w.ended ? Look(end: true, next: next) : Look(need: 2 * numbers.BLOCK)
+  }
+  if not numbers.is_empty(w.data, next) {
+    return Invalid("one empty block at byte {w.start + w.at}, and something after it: the archive is damaged")
+  }
+  Look(end: true, next: next + numbers.BLOCK)
+}
+
+// ================================================================ an entry
+
+// The entry of the header at `at`, with all that was said before it.
+private fn found(w: Window, first: Entry, at: Int, before: Before, globals: List[Record], how: Reading) -> Look! {
+  var e = first
+  if globals.len() > 0 or before.records.len() > 0 {
+    e = with_records(first, before.records, globals)
+  }
+  match before.name {
+    some(name) -> e.set_raw(name)
+    none -> {}
+  }
+  match before.target {
+    some(target) -> e.set_raw_target(target)
+    none -> {}
+  }
+  if e.size < 0 or e.size > numbers.TOO_LARGE {
+    return Invalid("a size of {e.size}")
+  }
+
+  var next = at + numbers.BLOCK
+  e.at = w.start + w.at
+  e.stored = header.has_contents(e.flag) ? e.size : 0
+  if e.flag == header.HOLES {
+    if e.format != entry.Gnu {
+      return Invalid("it has holes, in a way that only the program star knows")
+    }
+    let list = holes.of_gnu(w.data, at)
+    if list.need > 0 {
+      return wait(w, at, list, how)
+    }
+    next = list.next
+    short_enough(next - at, how)
+    e = holes.on(e, list.parts, numbers.number(w.data, at + holes.REAL_SIZE, 12), e.stored)
+  } else if before.records.len() > 0 {
+    let version = holes.version(before.records)
+    if version != "" {
+      let list = version == "0" ? holes.of_records(before.records, next) : holes.of_contents(w.data, next, e.stored)
+      if list.need > 0 {
+        return wait(w, next, list, how)
+      }
+      short_enough(list.next - next, how)
+      let stored = e.stored - (list.next - next)
+      next = list.next
+      e = holes.on(named(e), list.parts, holes.real_size(before.records) ?? e.size, stored)
+    }
+  }
+  e = finished(e)
+  e.data_at = w.start + next
+  limited(e, how)
+  Look(entry: e, next: next)
+}
+
+// The list that starts at `from` goes on after the bytes that are there.
+private fn wait(w: Window, from: Int, list: Holes, how: Reading) -> Look! {
+  short_enough(list.next - from, how)
+  if w.ended {
+    return Invalid("the archive is cut short")
+  }
+  Look(need: from + list.need - w.at)
+}
+
+private fn short_enough(list: Int, how: Reading) -> ! {
+  if settings.over(list, how.header_size) {
+    return settings.too_much("header_size", "the list of the parts of a file has {list} bytes", how.header_size)
+  }
+}
+
+// PAX's own way for holes has the real name in a record of its own.
+private fn named(e: Entry) -> Entry {
+  match entry.find(e.records, "GNU.sparse.name") {
+    some(r) -> r.value.len() > 0 ? e.with_raw(r.value) : e
+    none -> e
+  }
+}
+
+// What the names say: a file whose name ends with a `/` is a folder, for all programs
+// since the first ones. And what has no contents has no size, whatever it says.
+private fn finished(first: Entry) -> Entry! {
+  var e = first
+  if e.name.ends_with("/") {
+    if e.is_file() {
+      if e.size > 0 {
+        return Invalid("a folder with {e.size} bytes: programs don't agree on what follows it")
+      }
+      e.kind = entry.Folder
+    }
+    if e.is_folder() {
+      e = without_end(e)
+    }
+  }
+  if not header.has_contents(e.flag) {
+    e.size = 0
+  }
+  e
+}
+
+private fn without_end(e: Entry) -> Entry {
+  let raw = e.raw()
+  var end = raw.len()
+  while end > 1 and raw.byte(end - 1) == 47 {
+    end -= 1
+  }
+  e.with_raw(raw.slice(0, end))
+}
+
+private fn limited(e: Entry, how: Reading) -> ! {
+  if settings.over(e.size, how.entry_size) {
+    return settings.too_much("entry_size", "\"{e.name}\" has {e.size} bytes", how.entry_size)
+  }
+  if settings.over(e.name.len(), how.name_size) or settings.over(e.target.len(), how.name_size) {
+    return settings.too_much("name_size", "a name at byte {e.at} is too long", how.name_size)
+  }
+}
+
+// ================================================================ PAX
+
+// A name or a size said of all entries isn't taken: programs don't agree on it.
+private fn with_globals(before: Globals, more: List[Record], size: Int) -> Globals {
+  var all = before.all
+  var known = before.known
+  for r in more {
+    all.push(r)
+    match r.key {
+      "uname", "gname", "uid", "gid", "mtime", "atime", "ctime" -> {
+        var i = 0
+        while i < known.len() and known[i].key != r.key {
+          i += 1
+        }
+        if i < known.len() {
+          known[i] = r
+        } else {
+          known.push(r)
+        }
+      }
+      _ -> {}
+    }
+  }
+  Globals(all, before.size + size, known)
+}
+
+// The entry with what PAX says of it, and of all entries.
+private fn with_records(first: Entry, own: List[Record], globals: List[Record]) -> Entry! {
+  var e = first
+  for r in globals {
+    e = with_record(e, r)
+  }
+  for r in own {
+    e = with_record(e, r)
+  }
+  if own.len() > 0 {
+    e.records = own
+    e.format = entry.Pax
+  }
+  e
+}
+
+private fn with_record(first: Entry, r: Record) -> Entry! {
+  var e = first
+  if r.value.len() == 0 {
+    return e
+  }
+  match r.key {
+    "path" -> e.set_raw(r.value)
+    "linkpath" -> e.set_raw_target(r.value)
+    "uname" -> e.owner_name = r.text()
+    "gname" -> e.group_name = r.text()
+    "uid" -> e.owner = whole(r)
+    "gid" -> e.group = whole(r)
+    "size" -> e.size = whole(r)
+    "mtime" -> e.changed = records.moment(r.value)
+    "atime" -> e.read_at = records.moment(r.value)
+    "ctime" -> e.status_changed = records.moment(r.value)
+    _ -> {}
+  }
+  e
+}
+
+private fn whole(r: Record) -> Int! {
+  let n = records.decimal(r.value)
+  if n == numbers.NOT_A_NUMBER {
+    return Invalid("the record {r.key} of PAX isn't a number")
+  }
+  n
+}

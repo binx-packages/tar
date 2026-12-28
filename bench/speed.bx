@@ -1,0 +1,93 @@
+/*
+  What bench/go and bench/rust do too, one line for each: the work, the package,
+  the time in microseconds, and a count that must be the same.
+
+    binx run speed.bx FOLDER      with the archives that archives.py makes
+*/
+
+import fs
+import os
+import tar
+import time
+
+fn us(what: String, work: fn() -> Int!) -> ! {
+  var best = 1_000_000_000_000
+  var count = 0
+  for _i in 0..5 {
+    let start = time.now_ns()
+    count = work()
+    let took = time.now_ns() - start
+    best = took < best ? took : best
+  }
+  print("{what}|tar|{best.to_float() / 1_000.0}|{count}")
+}
+
+// The sizes of the names and of the contents, so that all of them are looked at.
+fn list(data: Bytes, contents: Bool) -> Int! {
+  let archive = tar.open_with(data, tar.Reading(memory: 0))
+  var sum = 0
+  for e in archive.entries {
+    sum += e.name.len() + e.size
+    if contents {
+      let b = archive.contents(e)
+      sum += b.len() > 0 ? b.byte(b.len() - 1) : 0
+    }
+  }
+  sum
+}
+
+// As a file or a connection gives it.
+fn stream(path: String) -> Int! {
+  let file = fs.open(path)
+  var r = tar.stream(file.read_block)
+  var sum = 0
+  while true {
+    r = r.next()
+    match r.entry {
+      some(e) -> {
+        r = r.rest()
+        sum += e.name.len() + e.size + (r.part.len() > 0 ? r.part.byte(r.part.len() - 1) : 0)
+      }
+      none -> break
+    }
+  }
+  file.close()
+  sum
+}
+
+fn write(names: List[String], contents: Bytes, how: tar.Writing) -> Int! {
+  var w = tar.writer_with(how)
+  for name in names {
+    w.add(name, contents)
+  }
+  w.finish().len()
+}
+
+fn main() -> ! {
+  let dir = os.args()[0]
+  let small = fs.read_raw("{dir}/small.tar")
+  let pax = fs.read_raw("{dir}/pax.tar")
+  let large = fs.read_raw("{dir}/large.tar")
+  let packed = fs.read_raw("{dir}/small.tar.gz")
+
+  us("list 20,000 files", fn() => list(small, false))
+  us("list 20,000 files, PAX", fn() => list(pax, false))
+  us("read 20,000 files of 1 KB", fn() => list(small, true))
+  us("read a .tar.gz of them", fn() => list(packed, true))
+  us("read 20,000 files from the disk", fn() => stream("{dir}/small.tar"))
+  us("read a file of 100 MB", fn() => list(large, true))
+
+  var names: List[String] = []
+  for i in 0..20_000 {
+    names.push("orders/2026/{i % 100}/order-{i}.csv")
+  }
+  var long: List[String] = []
+  for name in names {
+    long.push("commandes/montréal/{name}")
+  }
+  let kb = "x".repeat(1_000).to_bytes()
+  us("write 20,000 files of 1 KB", fn() => write(names, kb, tar.Writing()))
+  us("write 20,000 files of 1 KB, PAX", fn() => write(long, kb, tar.Writing()))
+  let big = "x".repeat(100_000_000).to_bytes()
+  us("write a file of 100 MB", fn() => write(["large.bin"], big, tar.Writing()))
+}

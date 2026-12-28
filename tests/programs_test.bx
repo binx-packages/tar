@@ -1,0 +1,152 @@
+/*
+  Archives of other programs: Go's own test files, and random ones made by Go, Rust,
+  GNU tar, bsdtar, busybox and Python (tools/archives). tests/data/expected.txt.gz has
+  what Go's reader finds in each.
+*/
+
+import crypto
+import fs
+import tar
+import tests.helping
+import time
+
+let ARCHIVES = "tests/data/archives"
+
+// What isn't read as Go does, with the reason.
+private fn differs(name: String) -> Bool {
+  match name {
+    // A header before no entry: Go says that the archive ends there.
+    "pax-path-hdr.tar" -> true
+    // What is said of all entries: Go gives it to its reader, and doesn't apply it.
+    "pax-global-records.tar" -> true
+    // Files of 16 GB, cut after their header, for tests of the header alone.
+    "writer-big.tar", "writer-big-long.tar" -> true
+    _ -> false
+  }
+}
+
+// One line, as tools/archives/go writes it.
+private fn line(e: tar.Entry, sum: String) -> String {
+  let flag = e.flag == 0 ? (e.is_folder() ? 53 : 48) : e.flag
+  let when = fn(t: time.Time?) -> String {
+    match t {
+      some(t) -> "{t.ns}"
+      none -> "-"
+    }
+  }
+  [
+    "{flag}",
+    helping.escaped(e.raw()),
+    "{e.size}",
+    "{e.mode}",
+    "{e.owner}",
+    "{e.group}",
+    helping.escaped(e.owner_name.to_bytes()),
+    helping.escaped(e.group_name.to_bytes()),
+    "{e.changed.ns}",
+    when(e.read_at),
+    when(e.status_changed),
+    helping.escaped(e.raw_target()),
+    "{e.major}",
+    "{e.minor}",
+    "{e.format}",
+    sum
+  ].join(" ")
+}
+
+private fn sum(data: Bytes) -> String {
+  crypto.sha256(data).hex().slice(0, 16)
+}
+
+// All that is in an archive, read from a source that gives so many bytes at a time.
+private fn lines(data: Bytes, size: Int, how: tar.Reading) -> List[String] {
+  var out: List[String] = []
+  var r = tar.stream_with(helping.pieces(data, size), how)
+  while true {
+    r = r.next() catch _ {
+      out.push("error")
+      return out
+    }
+    let e = match r.entry {
+      some(e) -> e
+      none -> return out
+    }
+    if e.size > 5_000_000 {
+      out.push(line(e, "-"))
+      continue
+    }
+    r = r.rest() catch _ {
+      out.push("error")
+      return out
+    }
+    out.push(line(e, sum(r.part)))
+  }
+}
+
+// Go doesn't always say a format, and takes some of `star` for its own.
+private fn same(ours: String, theirs: String) -> Bool {
+  if ours == theirs {
+    return true
+  }
+  let a = ours.split(" ")
+  let b = theirs.split(" ")
+  if a.len() != 16 or b.len() != 16 {
+    return false
+  }
+  for i in 0..16 {
+    if a[i] != b[i] and not (i == 14 and b[14].starts_with("<")) {
+      return false
+    }
+  }
+  true
+}
+
+fn test_every_archive_is_read_as_go_does() -> ! {
+  let how = tar.Reading(entry_size: 0, total_size: 0, memory: 0)
+  var wrong: List[String] = []
+  var entries = 0
+  for part in fs.read("tests/data/expected.txt.gz").split("== ") {
+    if part == "" {
+      continue
+    }
+    let theirs = part.trim().split("\n")
+    let name = theirs[0]
+    if differs(name) {
+      continue
+    }
+    let data = fs.read_bytes("{ARCHIVES}/{name}")
+
+    for size in [1_000_000_000, 700] {
+      let ours = lines(data, size, how)
+      if ours.len() != theirs.len() - 1 {
+        wrong.push("{name}: {ours.len()} lines, not {theirs.len() - 1}")
+      }
+      for i in 0..ours.len() {
+        if i + 1 < theirs.len() and not same(ours[i], theirs[i + 1]) and wrong.len() < 10 {
+          wrong.push("{name}:\n{ours[i]}\n{theirs[i + 1]}")
+        }
+      }
+      entries += ours.len()
+    }
+
+    // And the same all at once.
+    match tar.open_with(data, how) {
+      ok(archive) -> {
+        assert_eq(archive.entries.len(), theirs.len() - 1)
+        for i in 0..archive.entries.len() {
+          let e = archive.entries[i]
+          if e.size <= 5_000_000 and not same(line(e, sum(archive.contents(e))), theirs[i + 1]) {
+            wrong.push("{name}, opened: {e.name}")
+          }
+        }
+      }
+      err(e) -> {
+        if not theirs[theirs.len() - 1].starts_with("error") {
+          wrong.push("{name}: {e.message}")
+        }
+      }
+    }
+  }
+  assert_eq(wrong.join("\n"), "")
+  assert(entries > 10_000)
+}

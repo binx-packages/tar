@@ -1,0 +1,64 @@
+/*
+  settings: how much an archive may hold. An archive is small beside what comes out
+  of it, so the limits are there before anybody asks for them.
+*/
+
+let KB = 1_024
+let MB = 1_048_576
+let GB = 1_073_741_824
+
+// 0 is no limit.
+type Reading {
+  entries: Int = 100_000   // files, folders and links together
+  entry_size: Int = GB     // of one file, in bytes
+  total_size: Int = 4 * GB // of all of them together
+
+  // Of a name, and of where a link leads: 4,096 is what Linux takes.
+  name_size: Int = 4_096
+
+  // Of all that is said before one entry: names, attributes, the list of its parts.
+  header_size: Int = MB
+
+  // Of what `open` unpacks into memory: a .tar.gz, or a file with holes. A stream
+  // needs next to none.
+  memory: Int = 256 * MB
+
+  // Archives one after the other in one file, as `cat a.tar b.tar` makes them, are
+  // read to the end. If not, what comes after the first one isn't looked at.
+  joined: Bool = false
+}
+
+fn over(size: Int, limit: Int) -> Bool {
+  limit > 0 and size > limit
+}
+
+// A limit that was passed: `field` says which, for whoever wants to raise it.
+fn too_much(field: String, what: String, limit: Int) -> Error {
+  as_error(Invalid("{what}: the limit is {limit}. Raise `{field}` in tar.Reading if you trust it", {"limit": field}))
+}
+
+// `Invalid(...)` gives a result: this is the error in it.
+fn as_error(failure: Int!) -> Error {
+  match failure {
+    ok(_) -> panic("tar: a failure without a reason")
+    err(e) -> e
+  }
+}
+
+// The program that packed these bytes, as far as their start says: "" for none.
+fn packed_with(b: Bytes) -> String {
+  if b.len() < 6 {
+    return ""
+  }
+  let four = b.uint32_be(0)
+  if four >> 16 == 0x1F8B {
+    return "gzip"
+  }
+  if four == 0x28B52FFD {
+    return "Zstandard"
+  }
+  if four == 0xFD377A58 {
+    return "xz"
+  }
+  four >> 8 == 0x425A68 and b.byte(4) == 0x31 ? "bzip2" : ""
+}

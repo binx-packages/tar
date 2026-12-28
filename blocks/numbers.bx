@@ -1,0 +1,112 @@
+/*
+  numbers: what is written in the 512 bytes of a header: numbers in base 8 or as
+  bytes, and the sum that says whether the header is whole.
+*/
+
+let BLOCK = 512
+
+// No number: letters where digits should be, or more than an Int holds.
+let NOT_A_NUMBER = -9_223_372_036_854_775_807
+
+// More than any disk has: a size over this is damage, and sums of such sizes would
+// go past what an Int holds.
+let TOO_LARGE = 1 << 50
+
+// A number of a header: digits in base 8 with spaces and zeros around them, or, when
+// the first bit is set, the bytes of the number itself.
+@noinline
+fn number(b: Bytes, at: Int, size: Int) -> Int {
+  if b.byte(at) >= 128 {
+    return whole(b, at, size)
+  }
+  var from = at
+  var to = at + size
+  while from < to and (b.byte(from) == 32 or b.byte(from) == 0) {
+    from += 1
+  }
+  while to > from and (b.byte(to - 1) == 32 or b.byte(to - 1) == 0) {
+    to -= 1
+  }
+  var n = 0
+  for i in from..to {
+    let c = b.byte(i)
+    if c == 0 {
+      break
+    }
+    if c < 48 or c > 55 or n >= 1 << 60 {
+      return NOT_A_NUMBER
+    }
+    n = n << 3 | (c - 48)
+  }
+  n
+}
+
+// GNU's way for what doesn't fit in the digits: the highest byte first, and the
+// second bit says that it is negative.
+private fn whole(b: Bytes, at: Int, size: Int) -> Int {
+  let turned = b.byte(at) & 64 != 0 ? 255 : 0
+  var n = 0
+  for i in 0..size {
+    let c = b.byte(at + i) ^ turned
+    if n >= 1 << 55 {
+      return NOT_A_NUMBER
+    }
+    n = n << 8 | (i == 0 ? c & 127 : c)
+  }
+  turned == 0 ? n : -1 - n
+}
+
+// Where the text of a field ends: at its first 0, or with the field.
+@noinline
+fn text_end(b: Bytes, at: Int, size: Int) -> Int {
+  var i = at
+  while i < at + size and b.byte(i) != 0 {
+    i += 1
+  }
+  i
+}
+
+// The sum of the 512 bytes, with the eight of the sum itself as spaces.
+@noinline
+fn sum(b: Bytes, at: Int) -> Int {
+  // Four sums side by side in one number: 64 times two bytes fit in 16 bits.
+  let mask = 0x00FF00FF00FF00FF
+  var s = 0
+  for i in 0..64 {
+    let w = b.int64_le(at + i * 8)
+    s += (w & mask) + (w >> 8 & mask)
+  }
+  var total = (s & 0xFFFF) + (s >> 16 & 0xFFFF) + (s >> 32 & 0xFFFF) + (s >> 48 & 0xFFFF)
+  for i in 148..156 {
+    total += 32 - b.byte(at + i)
+  }
+  total
+}
+
+// Some old programs added up the bytes over 127 as negative numbers.
+fn old_sum(b: Bytes, at: Int) -> Int {
+  var total = sum(b, at)
+  for i in 0..BLOCK {
+    if b.byte(at + i) > 127 and (i < 148 or i >= 156) {
+      total -= 256
+    }
+  }
+  total
+}
+
+@noinline
+fn is_empty(b: Bytes, at: Int) -> Bool {
+  if b.byte(at) != 0 {
+    return false
+  }
+  var all = 0
+  for i in 0..64 {
+    all = all | b.int64_le(at + i * 8)
+  }
+  all == 0
+}
+
+// What is missing to a whole block after so many bytes.
+fn padding(size: Int) -> Int {
+  (BLOCK - size % BLOCK) % BLOCK
+}

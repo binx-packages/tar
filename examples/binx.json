@@ -1,0 +1,6 @@
+{
+  "name": "tar_examples",
+  "dependencies": {
+    "tar": ".."
+  }
+}

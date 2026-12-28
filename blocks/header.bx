@@ -1,0 +1,171 @@
+/*
+  header: the 512 bytes that are before each thing in an archive.
+
+    from  size
+       0   100  name                 257  8  "ustar\0" "00", or "ustar  \0" of GNU
+     100     8  mode                 265 32  name of the user
+     108     8  user                 297 32  name of the group
+     116     8  group                329  8  device, the first number
+     124    12  size                 337  8  device, the second number
+     136    12  changed              345     155 bytes of name that go before `name`,
+     148     8  sum of the header            or GNU's times and parts of a file
+     156     1  kind
+     157   100  target
+*/
+
+import blocks.numbers
+import blocks.records
+import entries.entry.{Entry, Format, Kind}
+import time
+
+// The letters of a kind. An old file has 0, and 7 was a file in one piece.
+let PLAIN = 48       // 0
+let HARD_LINK = 49   // 1
+let LINK = 50        // 2
+let CHAR_DEVICE = 51 // 3
+let BLOCK_DEVICE = 52
+let FOLDER = 53
+let PIPE = 54
+let PAX_NEXT = 120    // x: what follows is said of the next one
+let PAX_ALL = 103     // g: of all that come
+let LONG_NAME = 76    // L
+let LONG_TARGET = 75  // K
+let HOLES = 83        // S
+
+fn kind_of(flag: Int) -> Kind {
+  match flag {
+    0, 48, 55, 83 -> entry.File
+    49 -> entry.HardLink
+    50 -> entry.Link
+    51 -> entry.CharDevice
+    52 -> entry.BlockDevice
+    53 -> entry.Folder
+    54 -> entry.Pipe
+    _ -> entry.Other
+  }
+}
+
+fn flag_of(kind: Kind) -> Int {
+  match kind {
+    File, Other -> PLAIN
+    HardLink -> HARD_LINK
+    Link -> LINK
+    CharDevice -> CHAR_DEVICE
+    BlockDevice -> BLOCK_DEVICE
+    Folder -> FOLDER
+    Pipe -> PIPE
+  }
+}
+
+// Whether there are bytes of it in the archive. For the others a size can be
+// written, and says nothing.
+fn has_contents(flag: Int) -> Bool {
+  flag < HARD_LINK or flag > PIPE
+}
+
+// Which program's format it is.
+fn format_at(b: Bytes, at: Int) -> Format {
+  if b.byte(at + 257) != 117 or b.int32_be(at + 258) != 0x73746172 {
+    return entry.V7
+  }
+  if b.byte(at + 262) == 0 {
+    // "tar\0" at the very end
+    return b.int32_be(at + 508) == 0x74617200 ? entry.Star : entry.Ustar
+  }
+  b.byte(at + 262) == 32 and b.uint16_be(at + 263) == 0x2000 ? entry.Gnu : entry.V7
+}
+
+// Whether the sum in the header is that of its bytes.
+fn is_whole(b: Bytes, at: Int) -> Bool {
+  let said = numbers.number(b, at + 148, 8)
+  said == numbers.sum(b, at) or said == numbers.old_sum(b, at)
+}
+
+fn field(b: Bytes, at: Int, size: Int) -> Bytes {
+  b.slice(at, numbers.text_end(b, at, size))
+}
+
+// What the header at `at` says, without what PAX and GNU put before it.
+fn read(b: Bytes, at: Int) -> Entry! {
+  let format = format_at(b, at)
+  let flag = b.byte(at + 156)
+  let mode = numbers.number(b, at + 100, 8)
+  let owner = numbers.number(b, at + 108, 8)
+  let group = numbers.number(b, at + 116, 8)
+  let size = numbers.number(b, at + 124, 12)
+  let changed = numbers.number(b, at + 136, 12)
+  let bad = numbers.NOT_A_NUMBER
+  if mode == bad or owner == bad or group == bad or size == bad or changed == bad {
+    return Invalid("a number in it isn't one")
+  }
+  let name = field(b, at, 100)
+  var e = Entry(
+    "",
+    kind: kind_of(flag),
+    size: size,
+    mode: mode,
+    changed: records.at_second(changed, 0),
+    owner: owner,
+    group: group,
+    format: format,
+    flag: flag
+  )
+  if format != entry.V7 {
+    e.owner_name = field(b, at + 265, 32).to_string_lossy()
+    e.group_name = field(b, at + 297, 32).to_string_lossy()
+    e.major = numbers.number(b, at + 329, 8)
+    e.minor = numbers.number(b, at + 337, 8)
+    if e.major == bad or e.minor == bad {
+      return Invalid("a number in it isn't one")
+    }
+  }
+  if b.byte(at + 157) != 0 {
+    e.set_raw_target(field(b, at + 157, 100))
+  }
+  let before = match format {
+    Ustar -> field(b, at + 345, 155)
+    Star -> field(b, at + 345, 131)
+    Gnu -> old_go_prefix(b, at)
+    _ -> "".to_bytes()
+  }
+  match format {
+    Star -> {
+      e.read_at = when(b, at + 476)
+      e.status_changed = when(b, at + 488)
+    }
+    Gnu -> {
+      if before.len() == 0 {
+        e.read_at = when(b, at + 345)
+        e.status_changed = when(b, at + 357)
+      }
+    }
+    _ -> {}
+  }
+  e.set_raw(before.len() == 0 ? name : before + "/".to_bytes() + name)
+  e
+}
+
+// A time that may be missing.
+private fn when(b: Bytes, at: Int) -> time.Time? {
+  let seconds = b.byte(at) == 0 ? numbers.NOT_A_NUMBER : numbers.number(b, at, 12)
+  seconds == numbers.NOT_A_NUMBER ? none : records.at_second(seconds, 0)
+}
+
+// Go wrote names like this before version 1.8, in the place of GNU's two times: they
+// are a name when they are letters, and no times.
+private fn old_go_prefix(b: Bytes, at: Int) -> Bytes {
+  if is_time(b, at + 345) and is_time(b, at + 357) {
+    return "".to_bytes()
+  }
+  let text = field(b, at + 345, 155)
+  for i in 0..text.len() {
+    if text.byte(i) > 127 {
+      return "".to_bytes()
+    }
+  }
+  text
+}
+
+private fn is_time(b: Bytes, at: Int) -> Bool {
+  b.byte(at) == 0 or numbers.number(b, at, 12) != numbers.NOT_A_NUMBER
+}

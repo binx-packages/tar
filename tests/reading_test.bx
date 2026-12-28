@@ -1,0 +1,249 @@
+/*
+  Reading: an archive that is in memory, and one that comes in pieces.
+*/
+
+import shared
+import tar
+import tests.helping.{binary, ending, one, pieces, record, why}
+
+private fn small() -> Bytes! {
+  var w = tar.writer()
+  w.add_text("a.txt", "first")
+  w.add_text("b.txt", "b".repeat(2_000))
+  w.add_text("a.txt", "second")
+  w.hard_link("c.txt", "b.txt")
+  w.hard_link("d.txt", "c.txt")
+  w.hard_link("e.txt", "nowhere")
+  w.add("photo", binary([255, 254]))
+  w.finish()
+}
+
+fn test_finding_and_reading() -> ! {
+  let archive = tar.open(small())
+  assert_eq(archive.read_text("a.txt"), "second")
+  assert_eq(archive.contents(archive.entries[0]).to_string() ?? "", "first")
+  assert_eq(archive.read("c.txt").len(), 2_000)
+  assert_eq(archive.by_name().len(), 6)
+  match archive.by_name()["a.txt"] {
+    some(e) -> assert_eq(e.size, 6)
+    none -> panic("not there")
+  }
+  match archive.find("z") {
+    some(_) -> panic("found")
+    none -> {}
+  }
+  assert_eq(why(archive.read("z")), "\"z\" isn't in the archive")
+  assert(why(archive.read("d.txt")).contains("which isn't a file"))
+  assert(why(archive.read("e.txt")).contains("\"nowhere\" isn't in the archive"))
+  assert(why(archive.read_text("photo")).contains("isn't text"))
+  assert(why(archive.contents(tar.Entry("x", size: 9, data_at: 0, stored: 1 << 40))).contains("isn't an entry"))
+  let parts = [tar.Part(0, 1 << 40)]
+  assert(why(archive.contents(tar.Entry("x", size: 9, parts: parts))).contains("isn't an entry"))
+}
+
+fn test_an_archive_that_comes_a_byte_at_a_time() -> ! {
+  for size in [1, 7, 511, 513, 100_000] {
+    var r = tar.stream(pieces(small(), size))
+    var names: List[String] = []
+    while true {
+      r = r.next()
+      let e = match r.entry {
+        some(e) -> e
+        none -> break
+      }
+      r = r.read(3)
+      assert(r.part.len() <= 3)
+      r = r.rest()
+      names.push("{e.name} {r.part_at}")
+      if e.is_file() {
+        assert_eq(r.part_at + r.part.len(), e.size)
+      }
+
+      // At its end there is nothing.
+      r = r.read(10)
+      assert_eq(r.part.len(), 0)
+    }
+    assert_eq(names.len(), 7)
+
+    // After the end too.
+    r = r.next()
+    match r.entry {
+      some(_) -> panic("more")
+      none -> {}
+    }
+    assert(why(r.read(1)).contains("call `next` first"))
+  }
+}
+
+fn test_skipping_what_is_not_read() -> ! {
+  var w = tar.writer()
+  for i in 0..5 {
+    w.add_text("{i}", "x".repeat(300_000))
+  }
+  let data = w.finish()
+  let at = shared.number(0)
+  let read = shared.number(0)
+  let source = fn(count: Int) -> Bytes?! {
+    let from = at.get()
+    let to = from + count < data.len() ? from + count : data.len()
+    if from >= to {
+      return none
+    }
+    let _ = at.set(to)
+    let _ = read.add(to - from)
+    data.slice(from, to)
+  }
+  var r = tar.stream(source).skipping(fn(count) -> ! {
+    let _ = at.add(count)
+  })
+  var count = 0
+  while true {
+    r = r.next()
+    let _ = match r.entry {
+      some(e) -> e
+      none -> break
+    }
+    count += 1
+  }
+  assert_eq(count, 5)
+  assert(read.get() < data.len() / 2)
+
+  // Cut in the middle of the last one: skipping past the end is noticed.
+  let short = data.slice(0, data.len() - 100_000)
+  let place = shared.number(0)
+  var cut = tar.stream(fn(count: Int) -> Bytes?! {
+    let from = place.get()
+    let to = from + count < short.len() ? from + count : short.len()
+    if from >= to {
+      return none
+    }
+    let _ = place.set(to)
+    short.slice(from, to)
+  }).skipping(fn(count) -> ! {
+    let _ = place.add(count)
+  })
+  for _i in 0..5 {
+    cut = cut.next()
+  }
+  assert(why(cut.next()).contains("cut short: \"4\""))
+}
+
+fn test_a_file_with_holes_in_pieces() -> ! {
+  var w = tar.writer()
+  let whole = "a".repeat(512) + "\0".repeat(1_024) + "b".repeat(512) + "\0".repeat(3_000)
+  w.add_entry(tar.Entry("disk", parts: [tar.Part(0, 512), tar.Part(1_536, 512)]), whole.to_bytes())
+  let data = w.finish()
+
+  for size in [100, 700, 10_000] {
+    var r = tar.stream(pieces(data, size)).next()
+    var all = ""
+    while all.len() < whole.len() {
+      r = r.read(size)
+      assert_eq(r.part_at, all.len())
+      all = all + (r.part.to_string() ?? "?")
+    }
+    assert_eq(all, whole)
+
+    // Only what isn't zeros.
+    r = tar.stream(pieces(data, size)).next()
+    var parts = 0
+    while true {
+      r = r.read_data(600)
+      if r.part.len() == 0 {
+        break
+      }
+      parts += r.part.len()
+      assert_eq(whole.slice(r.part_at, r.part_at + 1), r.part_at < 512 ? "a" : "b")
+    }
+    assert_eq(parts, 1_024)
+    assert_eq(tar.stream(pieces(data, size)).next().rest().part.len(), whole.len())
+  }
+}
+
+fn test_what_is_said_of_all_entries() -> ! {
+  let first = one("g", "all", record("comment", "one") + record("uname", "lea") + record("mtime", "5"))
+  let second = one("g", "all", record("uname", "tom") + record("path", "ignored") + record("size", "77"))
+  let data = first + one("0", "a", "x") + second + one("0", "b", "x") + ending()
+  let archive = tar.open(data)
+  assert_eq([archive.entries[0].owner_name, archive.entries[1].owner_name], ["lea", "tom"])
+  assert_eq(archive.entries[1].name, "b")
+  assert_eq(archive.entries[1].size, 1)
+  assert_eq(archive.entries[1].changed.unix(), 5)
+  assert_eq(archive.globals.len(), 6)
+
+  let r = tar.stream(pieces(data, 1_000)).next()
+  assert_eq(r.globals().len(), 3)
+  match r.entry {
+    some(e) -> assert_eq(e.owner_name, "lea")
+    none -> panic("no entry")
+  }
+}
+
+fn test_archives_one_after_the_other() -> ! {
+  let two = small() + small()
+  assert_eq(tar.open(two).entries.len(), 7)
+  let how = tar.Reading(joined: true)
+  assert_eq(tar.open_with(two, how).entries.len(), 14)
+  var r = tar.stream_with(pieces(two, 5_000), how)
+  var count = 0
+  while true {
+    r = r.next()
+    let _ = match r.entry {
+      some(e) -> e
+      none -> break
+    }
+    count += 1
+  }
+  assert_eq(count, 14)
+}
+
+fn test_an_end_that_is_missing() -> ! {
+  // Without the two empty blocks, and without the zeros after the last file.
+  let data = one("0", "a", "text").slice(0, 516)
+  for bytes in [data, data + ending().slice(0, 508), data + ending().slice(0, 1_020)] {
+    assert_eq(tar.open(bytes).read_text("a"), "text")
+    var r = tar.stream(pieces(bytes, 100)).next()
+    r = r.next()
+    match r.entry {
+      some(_) -> panic("more")
+      none -> {}
+    }
+  }
+  assert_eq(tar.open("".to_bytes()).entries.len(), 0)
+  assert_eq(tar.open(ending()).entries.len(), 0)
+}
+
+fn test_a_source_that_fails() {
+  var r = tar.stream(fn(_count) -> Bytes?! {
+    return Unavailable("the connection is gone")
+  })
+  assert_eq(why(r.next()), "the connection is gone")
+}
+
+fn test_what_is_packed() -> ! {
+  for pair in [
+    ["zstandard", "28b52ffd0000"],
+    ["xz", "fd377a585a00"],
+    ["bzip2", "425a68393141"]
+  ] {
+    let data = binary(hex(pair[1]))
+    assert(why(tar.open(data)).lower().contains("packed with {pair[0]}"))
+    assert(why(tar.stream(pieces(data, 100)).next()).lower().contains("packed with {pair[0]}"))
+    assert(why(tar.stream(pieces(data, 1)).next()).lower().contains("packed with {pair[0]}"))
+  }
+
+  // Gzip too, when it comes in pieces: whoever reads the file unpacks it.
+  assert(why(tar.stream(pieces(binary(hex("1f8b08000000")), 100)).next()).contains("packed with gzip"))
+  assert(why(tar.open(binary(hex("1f8b08000000")))) != "")
+}
+
+private fn hex(text: String) -> List[Byte] {
+  let digits = "0123456789abcdef"
+  var out: List[Byte] = []
+  for i in 0..text.len() / 2 {
+    let a = digits.find(text.slice(2 * i, 2 * i + 1)) ?? 0
+    let b = digits.find(text.slice(2 * i + 1, 2 * i + 2)) ?? 0
+    out.push(a * 16 + b)
+  }
+  out
+}

@@ -1,0 +1,158 @@
+/*
+  records: what PAX says beside a header, one after the other as
+
+    30 mtime=1767225600.123456789\n
+
+  where 30 is the size of all of it, with the number itself and the line's end.
+*/
+
+import blocks.numbers
+import entries.entry.{Record}
+import time
+
+let SECOND = 1_000_000_000
+
+// The first and the last second that a time.Time can hold.
+let FIRST = -9_223_372_035
+let LAST = 9_223_372_035
+
+// ================================================================ reading
+
+fn read(b: Bytes, from: Int, to: Int) -> List[Record]! {
+  var out: List[Record] = []
+  var at = from
+  while at < to {
+    let end = record_end(b, at, to)
+    if end < 0 {
+      return Invalid("a record of PAX says a wrong size")
+    }
+    let space = next_byte(b, at, end, 32) + 1
+    let equals = next_byte(b, space, end, 61)
+    if equals == end or equals == space {
+      return Invalid("a record of PAX has no name")
+    }
+    let key = b.slice(space, equals)
+    let value = b.slice(equals + 1, end - 1)
+    if has_zero(key) or is_name(key) and has_zero(value) {
+      return Invalid("a record of PAX has a 0 byte in it")
+    }
+    out.push(Record(key.to_string_lossy(), value))
+    at = end
+  }
+  out
+}
+
+// Where the record at `at` ends, or -1 when that can't be.
+@noinline
+private fn record_end(b: Bytes, at: Int, to: Int) -> Int {
+  var size = 0
+  var i = at
+  while i < to and b.byte(i) != 32 {
+    let digit = b.byte(i) - 48
+    if digit < 0 or digit > 9 or size > to {
+      return -1
+    }
+    size = size * 10 + digit
+    i += 1
+  }
+  let end = at + size
+  if i == at or i + 1 >= end or end > to {
+    return -1
+  }
+  b.byte(end - 1) == 10 ? end : -1
+}
+
+// Where this byte is first, or `to`.
+@noinline
+fn next_byte(b: Bytes, from: Int, to: Int, what: Int) -> Int {
+  var i = from
+  while i < to and b.byte(i) != what {
+    i += 1
+  }
+  i
+}
+
+fn has_zero(b: Bytes) -> Bool {
+  next_byte(b, 0, b.len(), 0) < b.len()
+}
+
+private fn is_name(key: Bytes) -> Bool {
+  match key.to_string_lossy() {
+    "path", "linkpath", "uname", "gname" -> true
+    _ -> false
+  }
+}
+
+// A number in base 10, all of the text.
+fn decimal(b: Bytes) -> Int {
+  let from = b.len() > 0 and b.byte(0) == 45 ? 1 : 0
+  if from == b.len() {
+    return numbers.NOT_A_NUMBER
+  }
+  var n = 0
+  for i in from..b.len() {
+    let digit = b.byte(i) - 48
+    if digit < 0 or digit > 9 or n > 922_337_203_685_477_579 {
+      return numbers.NOT_A_NUMBER
+    }
+    n = n * 10 + digit
+  }
+  from == 1 ? -n : n
+}
+
+// "1767225600.123456789". What a time.Time can't hold becomes the nearest that it can.
+fn moment(b: Bytes) -> time.Time! {
+  let point = next_byte(b, 0, b.len(), 46)
+  let seconds = decimal(b.slice(0, point))
+  if seconds == numbers.NOT_A_NUMBER {
+    return Invalid("a time of PAX isn't a number")
+  }
+  var part = 0
+  for i in 1..10 {
+    let digit = point + i < b.len() ? b.byte(point + i) - 48 : 0
+    if digit < 0 or digit > 9 {
+      return Invalid("a time of PAX isn't a number")
+    }
+    part = part * 10 + digit
+  }
+  let down = b.len() > 0 and b.byte(0) == 45
+  at_second(seconds, down ? -part : part)
+}
+
+// So many seconds after 1970, as near as a time.Time can be.
+fn at_second(seconds: Int, part: Int) -> time.Time {
+  let s = seconds < FIRST ? FIRST : seconds > LAST ? LAST : seconds
+  time.Time(s * SECOND + (s == seconds ? part : 0), 0, none)
+}
+
+// ================================================================ writing
+
+// The records as PAX has them, with the number in front of each that counts itself.
+fn write(records: List[Record]) -> Bytes {
+  var out: List[Byte] = []
+  for r in records {
+    let rest = r.key.len() + r.value.len() + 3
+    var size = rest + "{rest}".len()
+    size = rest + "{size}".len()
+    out.append("{size} {r.key}=".to_bytes())
+    out.append(r.value)
+    out.push(10)
+  }
+  out.to_bytes()
+}
+
+// A moment as PAX has it: "1767225600", "1767225600.5", "-1.25".
+fn moment_text(t: time.Time) -> String {
+  let ns = t.ns
+  let part = ns % SECOND
+  let whole = "{ns / SECOND}"
+  if part == 0 {
+    return whole
+  }
+  let sign = ns < 0 and ns / SECOND == 0 ? "-" : ""
+  var digits = "{part < 0 ? -part : part}".pad_left(9, "0")
+  while digits.ends_with("0") {
+    digits = digits.slice(0, digits.len() - 1)
+  }
+  "{sign}{whole}.{digits}"
+}

@@ -1,0 +1,438 @@
+/*
+  What is written: read again, in every format, whole and in pieces; and what is
+  refused.
+*/
+
+import gzip
+import shared
+import tar
+import tests.helping.{binary, pieces, why}
+import time
+
+let PLAIN = tar.Writing()
+
+private fn made(e: tar.Entry, contents: String, how: tar.Writing) -> Bytes! {
+  var w = tar.writer_with(how)
+  w.add_entry(e, contents.to_bytes())
+  w.finish()
+}
+
+// Why an entry isn't written.
+private fn refused(e: tar.Entry, contents: String, how: tar.Writing) -> String {
+  why(made(e, contents, how))
+}
+
+// The same entry, after it was written and read.
+private fn again(e: tar.Entry, contents: String, how: tar.Writing) -> tar.Entry! {
+  let archive = tar.open(made(e, contents, how))
+  assert_eq(archive.entries.len(), 1)
+  assert_eq(archive.contents(archive.entries[0]).to_string(), contents)
+  archive.entries[0]
+}
+
+fn test_an_archive_of_everything() -> ! {
+  var w = tar.writer()
+  w.add_text("orders/laval.csv", "id,total\n1,14.37\n")
+  w.add("photos/pont.jpg", binary([255, 216]))
+  w.folder("empty")
+  w.folder("empty/too/")
+  w.link("latest.csv", "orders/laval.csv")
+  w.hard_link("orders/copy.csv", "orders/laval.csv")
+  w.add("nothing", "".to_bytes())
+  let archive = tar.open(w.finish())
+
+  var got: List[String] = []
+  for e in archive.entries {
+    got.push("{e.kind} {e.name} {e.permissions()} {e.size} {e.target} {e.format}")
+  }
+  assert_eq(got, [
+    "file orders/laval.csv 644 17  ustar",
+    "file photos/pont.jpg 644 2  ustar",
+    "folder empty 755 0  ustar",
+    "folder empty/too 755 0  ustar",
+    "link latest.csv 777 0 orders/laval.csv ustar",
+    "hard-link orders/copy.csv 644 0 orders/laval.csv ustar",
+    "file nothing 644 0  ustar"
+  ])
+  assert_eq(archive.read_text("orders/copy.csv"), "id,total\n1,14.37\n")
+  assert_eq(archive.read("empty").len(), 0)
+  assert(archive.entries[0].is_file() and not archive.entries[0].is_folder())
+}
+
+fn test_auto_takes_the_simplest_format() -> ! {
+  let long = "n".repeat(150)
+  let half = "m".repeat(90)
+  assert_eq(again(tar.Entry("a.txt"), "x", PLAIN).format, tar.Ustar)
+  assert_eq(again(tar.Entry("{half}/{half}"), "x", PLAIN).format, tar.Ustar)
+  assert_eq(again(tar.Entry("{half}/{half}"), "x", PLAIN).name, "{half}/{half}")
+  assert_eq(again(tar.Entry(long), "x", PLAIN).format, tar.Pax)
+  assert_eq(again(tar.Entry(long), "x", PLAIN).name, long)
+  assert_eq(again(tar.Entry("montréal.txt"), "x", PLAIN).format, tar.Pax)
+  assert_eq(again(tar.Entry("a", owner_name: "léa", group_name: "é"), "x", PLAIN).owner_name, "léa")
+  assert_eq(again(tar.Entry("a", owner_name: "u".repeat(40), group_name: "g".repeat(40)), "x", PLAIN).group_name, "g".repeat(40))
+  assert_eq(again(tar.Entry("a", owner: 3_000_000, group: 2_097_152), "x", PLAIN).owner, 3_000_000)
+  assert_eq(again(tar.Entry("a", group: 2_097_152), "x", PLAIN).group, 2_097_152)
+  assert_eq(again(tar.Entry("a", group: 2_097_151), "x", PLAIN).format, tar.Ustar)
+
+  let link = again(tar.Entry("a", kind: tar.Link, target: "é/{long}"), "", PLAIN)
+  assert_eq(link.target, "é/{long}")
+  let device = again(tar.Entry("dev", kind: tar.CharDevice, major: 5, minor: 1), "", PLAIN)
+  assert_eq([device.major, device.minor], [5, 1])
+  assert_eq(again(tar.Entry("dev", kind: tar.BlockDevice), "", PLAIN).kind, tar.BlockDevice)
+  assert_eq(again(tar.Entry("pipe", kind: tar.Pipe), "", PLAIN).kind, tar.Pipe)
+  assert_eq(again(tar.Entry("x", kind: tar.Other, flag: 86), "label", PLAIN).flag, 86)
+}
+
+fn test_every_format_keeps_what_it_can() -> ! {
+  let long = "dossier/" + "é".repeat(100)
+  let e = tar.Entry(long, owner: 9_000_000, changed: time.from_unix(-5))
+  for format in [tar.Gnu, tar.Pax] {
+    let back = again(e, "contents", tar.Writing(format: format))
+    assert_eq(back.format, format)
+    assert_eq(back.name, long)
+    assert_eq(back.owner, 9_000_000)
+    assert_eq(back.changed.unix(), -5)
+  }
+  let link = again(tar.Entry("a", kind: tar.Link, target: "t".repeat(200)), "", tar.Writing(format: tar.Gnu))
+  assert_eq(link.target, "t".repeat(200))
+
+  assert_eq(again(tar.Entry("a", owner_name: "lea"), "x", tar.Writing(format: tar.V7)).owner_name, "")
+  assert_eq(again(tar.Entry("a"), "x", tar.Writing(format: tar.Ustar)).format, tar.Ustar)
+
+  // Nothing more to say: PAX is ustar.
+  assert_eq(again(tar.Entry("a"), "x", tar.Writing(format: tar.Pax)).format, tar.Ustar)
+}
+
+private fn ns(t: time.Time?) -> Int {
+  match t {
+    some(t) -> t.ns
+    none -> 0
+  }
+}
+
+fn test_dates() -> ! {
+  let when = time.Time(1_790_000_000_250_000_000, 0, none)
+  let e = tar.Entry("a", changed: when, read_at: when, status_changed: time.Time(-1_500_000_000, 0, none))
+  let short = again(e, "x", PLAIN)
+  assert_eq(short.changed.ns, 1_790_000_000_000_000_000)
+  assert_eq(ns(short.read_at), 0)
+
+  let full = again(e, "x", tar.Writing(exact_times: true))
+  assert_eq(full.changed.ns, when.ns)
+  assert_eq(ns(full.read_at), when.ns)
+  assert_eq(ns(full.status_changed), -1_500_000_000)
+  assert_eq(full.record("ctime"), "-1.5")
+  let round = tar.Entry("a", read_at: time.from_unix(5))
+  assert_eq(again(round, "x", tar.Writing(exact_times: true)).record("atime"), "5")
+  let early = tar.Entry("a", changed: time.Time(-250_000_000, 0, none))
+  assert_eq(again(early, "x", tar.Writing(exact_times: true)).record("mtime"), "-0.25")
+
+  // One date for all that have none.
+  let fixed = again(tar.Entry("a"), "x", tar.Writing(changed: time.from_unix(1_700_000_000)))
+  assert_eq(fixed.changed.unix(), 1_700_000_000)
+}
+
+fn test_records_and_attributes() -> ! {
+  var w = tar.writer()
+  w.globals([tar.Record("comment", "from Laval".to_bytes())])
+  let note = tar.Record("SCHILY.xattr.user.note", "a=b\nc".to_bytes())
+  let size = tar.Record("size", "9".to_bytes())
+  w.add_entry(tar.Entry("a", records: [tar.Record("z", "1".to_bytes()), note, size]), "text".to_bytes())
+  let archive = tar.open(w.finish())
+  assert_eq(archive.globals[0].text(), "from Laval")
+
+  // The fields of the entry win over records with their names.
+  let e = archive.entries[0]
+  assert_eq(e.size, 4)
+  assert_eq(e.record("z"), "1")
+  assert_eq(e.record("size") ?? "none", "none")
+  assert_eq(e.attributes().len(), 1)
+  assert_eq(e.attributes()[0].key, "user.note")
+  assert_eq(e.attributes()[0].text(), "a=b\nc")
+}
+
+fn test_names_that_are_not_text() -> ! {
+  let name = "photo".to_bytes() + binary([255, 254]) + ".jpg".to_bytes()
+  let e = tar.Entry("").with_raw(name)
+  for format in [tar.Auto, tar.Gnu] {
+    let back = again(e, "x", tar.Writing(format: format))
+    assert_eq(back.raw(), name)
+    assert(back.name.contains("�"))
+  }
+  let link = tar.Entry("a", kind: tar.Link).with_raw_target(name)
+  assert_eq(again(link, "", PLAIN).raw_target(), name)
+}
+
+// Byte by byte what GNU tar, bsdtar and Python write: some programs take nothing else.
+fn test_the_bytes_of_a_header() -> ! {
+  let e = tar.Entry("a.txt", owner: 501, group: 20, owner_name: "lea", group_name: "staff", changed: time.from_unix(1_790_000_000))
+  let text = made(e, "text", PLAIN).to_string() ?? "?"
+  let first = "a.txt" + "\0".repeat(95) + "0000644\0" + "0000765\0" + "0000024\0" + "00000000004\0" + "15254235600\0"
+  assert_eq(text.slice(0, 148), first)
+  assert_eq(text.slice(148, 157), "011757\0 0")
+  assert_eq(text.slice(157, 512), "\0".repeat(100) + "ustar\000lea" + "\0".repeat(29) + "staff" + "\0".repeat(27) + "0000000\0" + "0000000\0" + "\0".repeat(167))
+  assert_eq(text.len(), 2_048)
+
+  // The same place in GNU's, whose sum is made twice.
+  let holes = made(tar.Entry("a", parts: []), "\0".repeat(600), PLAIN)
+  assert_eq([holes.byte(154), holes.byte(155), holes.byte(156)], [0, 32, 83])
+  assert(holes.byte(148) >= 48 and holes.byte(153) >= 48)
+}
+
+// ================================================================ holes
+
+// What the file really is.
+private fn with_holes() -> String {
+  "a".repeat(1_024) + "\0".repeat(7_168) + "b".repeat(512) + "\0".repeat(91_808)
+}
+
+fn test_files_with_holes() -> ! {
+  let parts = [tar.Part(0, 1_024), tar.Part(8_192, 512)]
+  let whole = with_holes()
+  for format in [tar.Auto, tar.Gnu, tar.Pax] {
+    for name in ["disk.img", "disque-é-{"n".repeat(120)}"] {
+      let e = tar.Entry(name, parts: parts)
+      let data = made(e, whole, tar.Writing(format: format))
+      assert(data.len() < 10_000)
+      let back = tar.open(data).entries[0]
+      assert_eq(back.name, name)
+      assert_eq(back.size, whole.len())
+      assert_eq(back.stored, 1_536)
+      assert_eq(tar.open(data).read(name).to_string(), whole)
+      assert_eq(back.format, format == tar.Pax ? tar.Pax : tar.Gnu)
+    }
+  }
+
+  // Many parts take more headers, and records or exact dates take PAX.
+  var many: List[tar.Part] = []
+  for i in 0..100 {
+    many.push(tar.Part(i * 1_024, 512))
+  }
+  let half = ("x".repeat(512) + "\0".repeat(512)).repeat(100)
+  for format in [tar.Gnu, tar.Pax] {
+    let back = again(tar.Entry("many", parts: many), half, tar.Writing(format: format))
+    assert_eq(back.stored, 51_200)
+  }
+  let noted = tar.Entry("a", parts: parts, records: [tar.Record("comment", "x".to_bytes())])
+  assert_eq(again(noted, whole, PLAIN).format, tar.Pax)
+
+  // No parts at all, and one that ends with the file.
+  assert_eq(again(tar.Entry("zeros", parts: []), "\0".repeat(3_000), PLAIN).stored, 0)
+  assert_eq(again(tar.Entry("end", parts: [tar.Part(512, 7)]), "\0".repeat(512) + "7 bytes", PLAIN).stored, 7)
+}
+
+fn test_parts_that_make_no_sense() {
+  let bad = [
+    [tar.Part(0, 512), tar.Part(0, 512)],
+    [tar.Part(0, 5_000)],
+    [tar.Part(512, 0)],
+    [tar.Part(100, 512)],
+    [tar.Part(0, 100)],
+    [tar.Part(-512, 512)],
+    [tar.Part(512, 9_223_372_036_854_775_807)]
+  ]
+  for parts in bad {
+    assert(refused(tar.Entry("a", parts: parts), "x".repeat(2_048), PLAIN).contains("parts"))
+  }
+  assert(refused(tar.Entry("a", kind: tar.Folder, parts: []), "", PLAIN).contains("only a file has parts"))
+}
+
+// ================================================================ refused
+
+fn test_what_no_format_has() {
+  let link = tar.Entry("a", kind: tar.Link)
+  let entry = tar.Entry("a")
+  for pair in [
+    [refused(tar.Entry("/etc/hosts"), "", PLAIN), "top of the disk"],
+    [refused(tar.Entry("../x"), "", PLAIN), "leaves the folder"],
+    [refused(tar.Entry(""), "", PLAIN), "empty"],
+    [refused(tar.Entry("a\0b"), "", PLAIN), "0 byte"],
+    [refused(tar.Entry("a\0b"), "", tar.Writing(any_name: true)), "0 byte"],
+    [refused(link, "", PLAIN), "link to nothing"],
+    [refused(tar.Entry("a/"), "x", PLAIN), "only a folder"],
+    [refused(tar.Entry("a", kind: tar.Folder), "x", PLAIN), "a folder has no contents"],
+    [refused(tar.Entry("a", kind: tar.Other, flag: 76), "x", PLAIN), "no program knows"],
+    [refused(tar.Entry("a", owner: -1), "x", PLAIN), "under 0"],
+    [refused(tar.Entry("a", owner: 1 << 62), "x", PLAIN), "a number over"],
+    [refused(tar.Entry("a", kind: tar.CharDevice, major: 1 << 30), "", PLAIN), "a device"],
+    [refused(tar.Entry("a", owner_name: "a\0"), "x", PLAIN), "0 byte"],
+    [refused(tar.Entry("a", records: [tar.Record("a=b", "".to_bytes())]), "x", PLAIN), "a record with the name"],
+    [refused(tar.Entry("a", records: [tar.Record("k", "x".repeat(1_100_000).to_bytes())]), "x", PLAIN), "the limit"],
+    [refused(entry, "x", tar.Writing(format: tar.Star)), "only read"]
+  ] {
+    assert(pair[0].contains(pair[1]), "{pair[0]}, not {pair[1]}")
+  }
+}
+
+fn test_what_one_format_has_no_room_for() {
+  let long = "n".repeat(150)
+  let noted = [tar.Record("comment", "x".to_bytes())]
+  let ustar = tar.Writing(format: tar.Ustar)
+  let v7 = tar.Writing(format: tar.V7)
+  let gnu = tar.Writing(format: tar.Gnu)
+  let when = time.Time(1_500_000_000, 0, none)
+  for pair in [
+    [refused(tar.Entry(long), "x", ustar), "ustar has no room for the record path"],
+    [refused(tar.Entry("a", parts: []), "x", ustar), "ustar has no room for a file with holes"],
+    [refused(tar.Entry("m".repeat(90) + "/" + "m".repeat(90)), "x", v7), "v7 has no room for so long a name"],
+    [refused(tar.Entry("a", kind: tar.Pipe), "", v7), "v7 has no pipe"],
+    [refused(tar.Entry("a", records: noted), "x", gnu), "gnu has no room for the record comment"],
+    [refused(tar.Entry("a", owner_name: long), "x", gnu), "gnu has no room for the record uname"],
+    [refused(tar.Entry("a", group_name: long), "x", gnu), "gnu has no room for the record gname"],
+    [refused(tar.Entry("a", changed: when), "x", tar.Writing(format: tar.Gnu, exact_times: true)), "the record mtime"]
+  ] {
+    assert(pair[0].contains(pair[1]), "{pair[0]}, not {pair[1]}")
+  }
+}
+
+fn test_any_name() -> ! {
+  let how = tar.Writing(any_name: true)
+  assert_eq(again(tar.Entry("/etc/hosts"), "x", how).name, "/etc/hosts")
+  assert_eq(again(tar.Entry("../x"), "x", how).place(), none)
+  assert_eq(again(tar.Entry("/{"é".repeat(80)}"), "x", how).name, "/{"é".repeat(80)}")
+}
+
+// ================================================================ in pieces
+
+fn test_an_entry_in_pieces() -> ! {
+  var w = tar.writer()
+  w.start(tar.Entry("known", size: 10))
+  w.write("01234".to_bytes())
+  w.write("56789".to_bytes())
+  w.start(tar.Entry("unknown"))
+  w.write("some ".to_bytes())
+  w.write("text".to_bytes())
+  w.start(tar.Entry("folder", kind: tar.Folder))
+  let archive = tar.open(w.finish())
+  assert_eq(archive.read_text("known"), "0123456789")
+  assert_eq(archive.read_text("unknown"), "some text")
+  assert_eq(archive.entries.len(), 3)
+}
+
+fn test_the_first_problem_is_the_one_that_is_told() {
+  var w = tar.writer()
+  w.start(tar.Entry("short", size: 10))
+  w.write("0".to_bytes())
+  w.add_text("next", "x")
+  w.start(tar.Entry("later", size: 1))
+  w.write("too much".to_bytes())
+  w.globals([])
+  assert_eq(why(w.finish()), "\"short\" ends 9 bytes before its size")
+  match w.problem {
+    some(e) -> assert_eq(e.message, "\"short\" ends 9 bytes before its size")
+    none -> panic("no problem")
+  }
+
+  var other = tar.writer()
+  other.start(tar.Entry("a", size: 1))
+  other.write("too much".to_bytes())
+  other.add_text("b", "x")
+  assert_eq(why(other.finish()), "\"a\" has more contents than its size says")
+
+  var said = tar.writer()
+  said.globals([tar.Record("k", "x".repeat(1_100_000).to_bytes())])
+  assert(why(said.finish()).contains("the limit"))
+}
+
+// ================================================================ to somewhere
+
+fn test_an_archive_that_goes_somewhere() -> ! {
+  for how in [tar.Writing(piece: 700), tar.Writing(piece: 700, gzip: true, level: 9), tar.Writing(gzip: true)] {
+    let got: shared.Table[Int, Bytes] = shared.table()
+    let count = shared.number(0)
+    var w = tar.writer_to_with(fn(b) -> ! {
+      got.put(count.add(1), b)
+    }, how)
+    w.add_text("small", "x")
+    w.add_text("large", "y".repeat(5_000))
+    w.close()
+    var all: List[Byte] = []
+    for i in 1..count.get() + 1 {
+      all.append(got.get(i) ?? binary([]))
+    }
+    let archive = tar.open(all.to_bytes())
+    assert_eq(archive.read_text("small"), "x")
+    assert_eq(archive.read_text("large"), "y".repeat(5_000))
+  }
+}
+
+fn test_a_place_that_fails() {
+  var w = tar.writer_to(fn(_b) -> ! {
+    return Unavailable("the disk is full")
+  })
+  w.add_text("a", "x".repeat(2_000_000))
+  w.add_text("b", "x")
+  match w.close() {
+    ok -> panic("closed")
+    err(e) -> assert_eq(e.message, "the disk is full")
+  }
+}
+
+fn test_gzip_in_memory() -> ! {
+  var w = tar.writer_with(tar.Writing(gzip: true))
+  w.add_text("a", "x".repeat(100_000))
+  let packed = w.finish()
+  assert(packed.len() < 2_000)
+  assert_eq(tar.open(packed).read("a").len(), 100_000)
+  assert_eq(tar.open(gzip.decompress(packed)).read("a").len(), 100_000)
+
+  // The same archive every time.
+  assert_eq(w.finish(), packed)
+}
+
+// ================================================================ large ones
+
+// The header of a file whose contents aren't written, as it's read again.
+private fn header(e: tar.Entry, how: tar.Writing) -> tar.Entry! {
+  let got: shared.Table[Int, Bytes] = shared.table()
+  var exact = how
+  exact.piece = 1
+  let count = shared.number(0)
+  var w = tar.writer_to_with(fn(b) -> ! {
+    got.put(count.add(1), b)
+  }, exact)
+  w.start(e)
+  match w.close() {
+    ok -> panic("it closed")
+    err(e) -> assert(e.message.contains("before its size"))
+  }
+  let r = tar.stream_with(pieces(got.get(1) ?? binary([]), 512), tar.Reading(entry_size: 0, total_size: 0)).next()
+  match r.entry {
+    some(e) -> e
+    none -> panic("nothing")
+  }
+}
+
+fn test_files_that_are_larger_than_8_gb() -> ! {
+  let size = 20 * tar.GB
+  assert_eq(header(tar.Entry("a", size: size), PLAIN).size, size)
+  assert_eq(header(tar.Entry("a", size: size), PLAIN).record("size"), "{size}")
+  assert_eq(header(tar.Entry("a", size: size), tar.Writing(format: tar.Gnu)).size, size)
+  assert_eq(header(tar.Entry("a", size: 8 * tar.GB - 1), PLAIN).format, tar.Ustar)
+  let disk = tar.Entry("a", size: 2 * size, parts: [tar.Part(0, size)])
+  for format in [tar.Pax, tar.Gnu] {
+    assert_eq(header(disk, tar.Writing(format: format)).size, 2 * size)
+    assert_eq(header(disk, tar.Writing(format: format)).stored, size)
+  }
+
+  var w = tar.writer_with(tar.Writing(format: tar.Ustar))
+  w.start(tar.Entry("a", size: size))
+  assert(why(w.finish()).contains("ustar has no room for the record size"))
+}
+
+fn test_names_that_other_programs_could_take_for_a_folder() -> ! {
+  // Cut at 100 bytes, this one would end with a /.
+  let name = "n".repeat(99) + "/" + "m".repeat(120)
+  let data = made(tar.Entry(name), "x", tar.Writing(format: tar.Gnu))
+  assert_eq(data.byte(1_024 + 99), 0)
+  assert_eq(data.byte(1_024 + 98), 110)
+  assert_eq(tar.open(data).entries[0].name, name)
+
+  // A folder with an accent: the slash at its end isn't part of the name.
+  assert_eq(again(tar.Entry("photos/été", kind: tar.Folder), "", PLAIN).name, "photos/été")
+
+  // One that ustar can cut, with a record: PAX has no use for the cut.
+  let long = "m".repeat(90) + "/" + "m".repeat(90)
+  let noted = tar.Entry(long, records: [tar.Record("comment", "x".to_bytes())])
+  assert_eq(again(noted, "x", PLAIN).name, long)
+}

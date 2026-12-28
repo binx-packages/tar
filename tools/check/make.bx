@@ -1,0 +1,101 @@
+/*
+  Random archives of this package, for other programs to read: check.sh runs it.
+
+    binx run make.bx auto 500 out.tar out.txt
+
+  out.txt has a line for each entry, to compare with what check.py finds.
+*/
+
+import crypto
+import fs
+import os
+import tar
+import time
+
+fn dice(high: Int) -> Int {
+  (crypto.random_bytes(8).int64_le(0) & 0xFFFFFFFFFFFF) % high
+}
+
+fn name(long: Bool) -> String {
+  let parts = ["orders", "2026", "café", "Montréal", "a", "b c", "photos", "laval.csv", ".hidden", "日本"]
+  var out: List[String] = []
+  for _i in 0..1 + dice(5) {
+    out.push(parts[dice(parts.len())])
+  }
+  if long {
+    out.push("long".repeat(10 + dice(40)))
+  }
+  out.join("/")
+}
+
+fn main() -> ! {
+  let args = os.args()
+  let format = match args[0] {
+    "ustar" -> tar.Ustar
+    "gnu" -> tar.Gnu
+    "pax" -> tar.Pax
+    _ -> tar.Auto
+  }
+  var w = tar.writer_with(tar.Writing(format: format, gzip: args[2].ends_with(".gz")))
+  var lines: List[String] = []
+  var files: List[String] = []
+  for i in 0..args[1].to_int() ?? 100 {
+    // Each in a folder of its own, so that none is another's folder.
+    let path = "{i}/{name(format != tar.Ustar and dice(3) == 0)}"
+    var e = tar.Entry(path, mode: 256 | dice(512), changed: time.from_unix(1_700_000_000 + dice(90_000_000)))
+    if dice(4) == 0 and format != tar.Ustar {
+      e.owner = dice(1 << 30)
+      e.owner_name = "léa"
+    }
+    var contents = ""
+    match dice(8) {
+      0 -> {
+        e.kind = tar.Folder
+        e.mode = e.mode | 448
+      }
+      1 -> {
+        e.kind = tar.Link
+        e.target = name(format != tar.Ustar and dice(3) == 0)
+      }
+      2 -> {
+        if files.len() > 0 {
+          e.kind = tar.HardLink
+          e.target = files[dice(files.len())]
+        }
+      }
+      3 -> {
+        if format != tar.Ustar {
+          var parts: List[tar.Part] = []
+          for block in 0..1 + dice(40) {
+            if dice(3) == 0 {
+              parts.push(tar.Part(contents.len(), 4_096))
+              contents = contents + "{dice(9)}".repeat(4_096)
+            } else {
+              contents = contents + "\0".repeat(4_096)
+            }
+          }
+          e.parts = parts
+        }
+      }
+      _ -> contents = "{dice(1_000_000)},Laval\n".repeat(dice(200))
+    }
+    if format == tar.Ustar {
+      e.name = plain(e.name)
+      e.target = plain(e.target)
+    }
+    if e.is_file() {
+      files.push(e.name)
+    }
+    e.size = contents.len()
+    w.add_entry(e, contents.to_bytes())
+    let sum = e.is_file() ? crypto.sha256(contents.to_bytes()).hex().slice(0, 16) : "-"
+    let mode = e.kind == tar.Link ? "-" : e.permissions()
+    lines.push("{e.kind}|{e.name}|{contents.len()}|{mode}|{e.owner}|{e.owner_name}|{e.changed.unix()}|{e.target}|{sum}")
+  }
+  fs.write_bytes(args[2], w.finish())
+  fs.write(args[3], lines.join("\n") + "\n")
+}
+
+fn plain(text: String) -> String {
+  text.replace("é", "e").replace("日本", "nihon")
+}

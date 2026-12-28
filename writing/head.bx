@@ -1,0 +1,301 @@
+/*
+  head: the bytes that go before the contents of an entry.
+*/
+
+import blocks.header
+import blocks.numbers
+import blocks.records
+import entries.entry.{Entry, Format, Part, Record}
+import writing.plan.{Plan}
+
+/*
+  The 512 bytes of a header. The numbers in `n`, in this order:
+
+    mode, owner, group, size, changed, kind, major, minor, format
+
+  where the format is 0 for v7, 1 for ustar and PAX, 2 for GNU. One function does it
+  all, on numbers and bytes alone, because the compiler makes the fastest code of that.
+*/
+@noinline
+private fn filled(name: Bytes, prefix: Bytes, target: Bytes, user: Bytes, group: Bytes, n: List[Int]) -> List[Byte] {
+  var b: List[Byte] = List.filled(numbers.BLOCK, 0)
+  for i in 0..(name.len() < 100 ? name.len() : 100) {
+    b[i] = name.byte(i)
+  }
+  for i in 0..(target.len() < 100 ? target.len() : 100) {
+    b[157 + i] = target.byte(i)
+  }
+  b[156] = n[5]
+  let format = n[8]
+
+  // Digits in base 8, with a 0 after them. What doesn't fit is written as GNU does,
+  // or, when it's said elsewhere, as 0.
+  for field in 0..(format == 0 ? 5 : 7) {
+    let at = field < 3 ? 100 + field * 8 : field < 5 ? 88 + field * 12 : 289 + field * 8
+    let size = field == 3 or field == 4 ? 12 : 8
+    let value = field < 5 ? n[field] : n[field + 1]
+    let fits = value >= 0 and value >> 3 * (size - 1) == 0
+    var rest = fits or format == 2 ? value : 0
+    if fits or format != 2 {
+      for i in 2..size + 1 {
+        b[at + size - i] = 48 + (rest & 7)
+        rest = rest >> 3
+      }
+    } else {
+      for i in 1..size + 1 {
+        b[at + size - i] = rest & 255
+        rest = rest >> 8
+      }
+      b[at] = b[at] | 128
+    }
+  }
+
+  if format != 0 {
+    // "ustar\0" "00", or "ustar  \0"
+    b[257] = 117
+    b[258] = 115
+    b[259] = 116
+    b[260] = 97
+    b[261] = 114
+    b[262] = format == 2 ? 32 : 0
+    b[263] = format == 2 ? 32 : 48
+    b[264] = format == 2 ? 0 : 48
+    for i in 0..(user.len() < 32 ? user.len() : 32) {
+      b[265 + i] = user.byte(i)
+    }
+    for i in 0..(group.len() < 32 ? group.len() : 32) {
+      b[297 + i] = group.byte(i)
+    }
+    for i in 0..(prefix.len() < 155 ? prefix.len() : 155) {
+      b[345 + i] = prefix.byte(i)
+    }
+  }
+
+  // Some programs take a name that is cut at a `/` for a folder.
+  if name.len() > 100 {
+    var last = 99
+    while last > 0 and b[last] == 47 {
+      b[last] = 0
+      last -= 1
+    }
+  }
+
+  // The sum of it all comes last, with its own place as spaces: six digits, a 0 and a
+  // space. Python and bsdtar take no other order.
+  var sum = 256
+  for i in 0..numbers.BLOCK {
+    sum += b[i]
+  }
+  for i in 0..6 {
+    b[153 - i] = 48 + (sum & 7)
+    sum = sum >> 3
+  }
+  b[155] = 32
+  b
+}
+
+// Everything before the contents. `stored`: how many bytes of contents there will be.
+fn of(e: Entry, name: Bytes, stored: Int, p: Plan) -> Bytes! {
+  if p.format == entry.Gnu {
+    return gnu(e, name, stored)
+  }
+  if p.format != entry.Pax {
+    return block(e, p, stored).to_bytes()
+  }
+  match e.parts {
+    some(parts) -> pax_holes(e, name, stored, with_end(parts, e.size), p)
+    none -> pax(e, name, stored, p)
+  }
+}
+
+private fn block(e: Entry, p: Plan, stored: Int) -> List[Byte] {
+  let format = p.format == entry.V7 ? 0 : p.format == entry.Gnu ? 2 : 1
+  let n = [
+    e.mode,
+    e.owner,
+    e.group,
+    stored,
+    e.changed.unix(),
+    e.kind == entry.Other ? e.flag : header.flag_of(e.kind),
+    e.major,
+    e.minor,
+    format
+  ]
+  filled(p.name, p.prefix, e.raw_target(), e.owner_name.to_bytes(), e.group_name.to_bytes(), n)
+}
+
+// A file that ends with a hole has an empty part at its end, or some programs don't
+// see how long it is.
+private fn with_end(parts: List[Part], size: Int) -> List[Part] {
+  var out = parts
+  let end = parts.len() == 0 ? 0 : parts[parts.len() - 1].at + parts[parts.len() - 1].size
+  if end < size {
+    out.push(Part(size, 0))
+  }
+  out
+}
+
+// ================================================================ PAX
+
+// A header of its own with the records, then the entry's, which says what it can.
+private fn pax(e: Entry, name: Bytes, stored: Int, p: Plan) -> Bytes! {
+  let main = Plan(entry.Pax, [], "".to_bytes(), plain(name))
+  var shown = e
+  shown = shown.with_raw_target(plain(e.raw_target()))
+  shown.owner_name = plain(e.owner_name.to_bytes()).to_string_lossy()
+  shown.group_name = plain(e.group_name.to_bytes()).to_string_lossy()
+  var out = said(header.PAX_NEXT, beside(name, "PaxHeaders.0"), records.write(p.records))
+  out.append(block(shown, main, stored).to_bytes())
+  out.to_bytes()
+}
+
+// The records of all entries that come.
+fn globals(all: List[Record]) -> Bytes! {
+  said(header.PAX_ALL, "GlobalHead.0.0".to_bytes(), records.write(plan.sorted(all))).to_bytes()
+}
+
+// Version 1.0 of the holes: the list goes before the contents, in whole blocks.
+private fn pax_holes(e: Entry, name: Bytes, stored: Int, parts: List[Part], p: Plan) -> Bytes! {
+  var list = ["{parts.len()}\n"]
+  for part in parts {
+    list.push("{part.at}\n{part.size}\n")
+  }
+  let text = list.join("").to_bytes()
+  let map = text + zeros(numbers.padding(text.len()))
+
+  // The size is that of both, and the name is in a record that other programs don't
+  // know: they show this one, and the file as it is stored.
+  var all: List[Record] = [
+    Record("GNU.sparse.major", "1".to_bytes()),
+    Record("GNU.sparse.minor", "0".to_bytes()),
+    Record("GNU.sparse.name", name),
+    Record("GNU.sparse.realsize", "{e.size}".to_bytes())
+  ]
+  let size = stored + map.len()
+  for r in p.records {
+    if r.key != "path" and r.key != "size" {
+      all.push(r)
+    }
+  }
+  if size > plan.largest(12) {
+    all.push(Record("size", "{size}".to_bytes()))
+  }
+  pax(e, beside(name, "GNUSparseFile.0"), size, Plan(entry.Pax, plan.sorted(all), "".to_bytes(), name)) + map
+}
+
+// "a/b.txt" with this folder: "a/PaxHeaders.0/b.txt".
+private fn beside(name: Bytes, folder: String) -> Bytes {
+  var end = name.len()
+  while end > 1 and name.byte(end - 1) == 47 {
+    end -= 1
+  }
+  var at = end
+  while at > 0 and name.byte(at - 1) != 47 {
+    at -= 1
+  }
+  name.slice(0, at) + "{folder}/".to_bytes() + name.slice(at, end)
+}
+
+// Without the bytes over 127, for programs that don't read the records.
+private fn plain(text: Bytes) -> Bytes {
+  if plan.is_plain(text) {
+    return text
+  }
+  var out: List[Byte] = []
+  for i in 0..text.len() {
+    if text.byte(i) < 128 {
+      out.push(text.byte(i))
+    }
+  }
+  out.to_bytes()
+}
+
+// An entry that says something of others.
+private fn said(flag: Int, name: Bytes, what: Bytes) -> List[Byte]! {
+  if what.len() > MOST_SAID {
+    return Invalid("{what.len()} bytes of names and records: the limit of Go's and other programs is {MOST_SAID}")
+  }
+  let none_ = "".to_bytes()
+  let format = flag == header.PAX_NEXT or flag == header.PAX_ALL ? 1 : 2
+  var out = filled(plain(name), none_, none_, none_, none_, [0, 0, 0, what.len(), 0, flag, 0, 0, format])
+  out.append(what)
+  out.append(zeros(numbers.padding(what.len())))
+  out
+}
+
+let MOST_SAID = 1_048_576
+
+// ================================================================ GNU
+
+private fn gnu(e: Entry, name: Bytes, stored: Int) -> Bytes! {
+  let end = "\0".to_bytes()
+  let long = "././@LongLink".to_bytes()
+  var out: List[Byte] = []
+  if name.len() > 100 {
+    out = said(header.LONG_NAME, long, name + end)
+  }
+  if e.raw_target().len() > 100 {
+    let target = said(header.LONG_TARGET, long, e.raw_target() + end)
+    out.append(target.to_bytes())
+  }
+  let main = Plan(entry.Gnu, [], "".to_bytes(), name)
+  let last = block(e, main, stored)
+  match e.parts {
+    some(parts) -> out.append(gnu_holes(last, e.size, with_end(parts, e.size)))
+    none -> out.append(last.to_bytes())
+  }
+  out.to_bytes()
+}
+
+// Four parts in the header, and 21 in each block after it.
+private fn gnu_holes(first: List[Byte], size: Int, parts: List[Part]) -> Bytes {
+  var b = first
+  b[156] = header.HOLES
+  b[482] = parts.len() > 4 ? 1 : 0
+  var next = 0
+  var at = 386
+  var end = 386 + 4 * 24
+  while true {
+    while at < end and next < parts.len() {
+      for n in [parts[next].at, parts[next].size] {
+        // As GNU writes large numbers: the first bit, and then the number itself.
+        for i in 0..8 {
+          b[at + 4 + i] = n >> 8 * (7 - i) & 255
+        }
+        b[at] = 128
+        at += 12
+      }
+      next += 1
+    }
+    if next == parts.len() {
+      break
+    }
+    if b.len() > numbers.BLOCK {
+      b[b.len() - 8] = 1
+    }
+    at = b.len()
+    end = at + 21 * 24
+    b.append(zeros(numbers.BLOCK))
+  }
+  for i in 0..8 {
+    b[487 + i] = size >> 8 * (7 - i) & 255
+  }
+  b[483] = 128
+  resummed(b)
+}
+
+// With the sum of the header as it is now.
+private fn resummed(b: List[Byte]) -> Bytes {
+  var out = b
+  var sum = numbers.sum(b.to_bytes(), 0)
+  for i in 0..6 {
+    out[153 - i] = 48 + (sum & 7)
+    sum = sum >> 3
+  }
+  out.to_bytes()
+}
+
+fn zeros(count: Int) -> Bytes {
+  let out: List[Byte] = List.filled(count, 0)
+  out.to_bytes()
+}

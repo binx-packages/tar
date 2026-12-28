@@ -1,0 +1,206 @@
+/*
+  plan: which format has room for an entry, and what has to be said beside its
+  header.
+
+  Every program reads `ustar`, so that is what an entry gets when it fits: names up
+  to 100 bytes (or 255, with a `/` at the right place) without accents, files up to
+  8 GB. For all else there is PAX. Files with holes are written as GNU does it,
+  because all programs read that.
+*/
+
+import blocks.numbers
+import blocks.records
+import entries.entry.{Entry, Format, Record}
+import entries.names
+
+type Plan {
+  format: Format
+  records: List[Record] = [] // for PAX
+  prefix: Bytes              // the first part of a name, for ustar
+  name: Bytes
+}
+
+// What PAX has a record for, and the fields of an entry too.
+fn is_known(key: String) -> Bool {
+  match key {
+    "path", "linkpath", "uname", "gname", "uid", "gid", "size", "mtime", "atime", "ctime" -> true
+    _ -> key.starts_with("GNU.sparse.")
+  }
+}
+
+// The largest number that a field of so many bytes has room for, in base 8.
+fn largest(size: Int) -> Int {
+  (1 << 3 * (size - 1)) - 1
+}
+
+fn is_plain(b: Bytes) -> Bool {
+  for i in 0..b.len() {
+    if b.byte(i) > 127 {
+      return false
+    }
+  }
+  true
+}
+
+// Where a long name can be cut in two for ustar: at a `/`, with 155 bytes at most
+// before it and 100 after. -1 when it can't.
+private fn cut(name: Bytes) -> Int {
+  var i = name.len() - 2 < 155 ? name.len() - 2 : 155
+  while i > 0 and name.len() - i - 1 <= 100 {
+    if name.byte(i) == 47 {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+// `exact`: with parts of a second, and the times that only PAX and GNU have.
+fn of(e: Entry, name: Bytes, stored: Int, wanted: Format, exact: Bool) -> Plan! {
+  let target = e.raw_target()
+  let nothing = "".to_bytes()
+  if names.has_zero(name) or names.has_zero(target) {
+    return Invalid("a name with a 0 byte")
+  }
+  if names.has_zero(e.owner_name.to_bytes()) or names.has_zero(e.group_name.to_bytes()) {
+    return Invalid("the name of a user or a group with a 0 byte")
+  }
+  if e.owner > numbers.TOO_LARGE or e.group > numbers.TOO_LARGE or e.size > numbers.TOO_LARGE {
+    return Invalid("a number over {numbers.TOO_LARGE}")
+  }
+  if e.owner < 0 or e.group < 0 or e.major < 0 or e.minor < 0 {
+    return Invalid("a number under 0")
+  }
+  if e.major > largest(8) or e.minor > largest(8) {
+    return Invalid("a device with a number over {largest(8)}")
+  }
+  let owner_name = e.owner_name.to_bytes()
+  let group_name = e.group_name.to_bytes()
+  let seconds = e.changed.unix()
+
+  // What doesn't fit goes into a record.
+  var more: List[Record] = []
+  let at = name.len() > 100 ? cut(name) : 0
+  if at < 0 or not is_plain(name) {
+    more.push(Record("path", name))
+  }
+  if target.len() > 100 or not is_plain(target) {
+    more.push(Record("linkpath", target))
+  }
+  if owner_name.len() > 32 or not is_plain(owner_name) {
+    more.push(Record("uname", owner_name))
+  }
+  if group_name.len() > 32 or not is_plain(group_name) {
+    more.push(Record("gname", group_name))
+  }
+  if e.owner > largest(8) {
+    more.push(Record("uid", "{e.owner}".to_bytes()))
+  }
+  if e.group > largest(8) {
+    more.push(Record("gid", "{e.group}".to_bytes()))
+  }
+  if stored > largest(12) {
+    more.push(Record("size", "{stored}".to_bytes()))
+  }
+  if seconds < 0 or seconds > largest(12) or exact and e.changed.ns % records.SECOND != 0 {
+    let when = exact ? records.moment_text(e.changed) : "{seconds}"
+    more.push(Record("mtime", when.to_bytes()))
+  }
+
+  // And what GNU has no place for either.
+  var only_pax: List[Record] = []
+  for r in more {
+    if r.key == "uname" and owner_name.len() > 32 or r.key == "gname" and group_name.len() > 32 {
+      only_pax.push(r)
+    }
+  }
+  for r in e.records {
+    if not is_known(r.key) {
+      if r.key == "" or r.key.contains("=") or names.has_zero(r.key.to_bytes()) {
+        return Invalid("a record with the name \"{r.key}\"")
+      }
+      only_pax.push(r)
+      more.push(r)
+    }
+  }
+  if exact {
+    if e.changed.ns % records.SECOND != 0 {
+      only_pax.push(Record("mtime", nothing))
+    }
+    match e.read_at {
+      some(t) -> {
+        only_pax.push(Record("atime", nothing))
+        more.push(Record("atime", records.moment_text(t).to_bytes()))
+      }
+      none -> {}
+    }
+    match e.status_changed {
+      some(t) -> {
+        only_pax.push(Record("ctime", nothing))
+        more.push(Record("ctime", records.moment_text(t).to_bytes()))
+      }
+      none -> {}
+    }
+  }
+  let holes = match e.parts {
+    some(_) -> true
+    none -> false
+  }
+
+  let format = match wanted {
+    Auto -> {
+      if holes and only_pax.len() == 0 {
+        entry.Gnu
+      } else {
+        more.len() > 0 or holes ? entry.Pax : entry.Ustar
+      }
+    }
+    Pax -> more.len() > 0 or holes ? entry.Pax : entry.Ustar
+    Star -> return Invalid("the format star is only read")
+    _ -> wanted
+  }
+  match format {
+    Ustar -> {
+      if more.len() > 0 or holes {
+        return Invalid("ustar has no room for {what(more, holes)}: use pax, or auto")
+      }
+      if at > 0 {
+        return Plan(entry.Ustar, prefix: name.slice(0, at), name: name.slice(at + 1, name.len()))
+      }
+    }
+    V7 -> {
+      if name.len() > 100 or more.len() > 0 or holes {
+        return Invalid("v7 has no room for {what(more, holes)}: use pax, or auto")
+      }
+      match e.kind {
+        CharDevice, BlockDevice, Pipe, Other -> return Invalid("v7 has no {e.kind}")
+        _ -> {}
+      }
+    }
+    Gnu -> {
+      if only_pax.len() > 0 {
+        return Invalid("gnu has no room for {what(only_pax, false)}: use pax, or auto")
+      }
+    }
+    _ -> {
+      if at > 0 {
+        more.push(Record("path", name))
+      }
+      return Plan(entry.Pax, sorted(more), nothing, name)
+    }
+  }
+  Plan(format, [], nothing, name)
+}
+
+private fn what(more: List[Record], holes: Bool) -> String {
+  if holes {
+    return "a file with holes"
+  }
+  more.len() == 0 ? "so long a name" : "the record {more[0].key}"
+}
+
+fn sorted(all: List[Record]) -> List[Record] {
+  var out = all
+  out.sort_by(fn(r) => r.key)
+  out
+}

@@ -1,0 +1,112 @@
+/*
+  helping: what several tests use.
+*/
+
+import crypto
+import shared
+
+// What went wrong: "" when nothing did.
+fn why[T](result: T!) -> String {
+  match result {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn binary(all: List[Byte]) -> Bytes {
+  all.to_bytes()
+}
+
+// A name without spaces, as tools/archives/go writes it.
+fn escaped(name: Bytes) -> String {
+  var out: List[Byte] = [39]
+  for i in 0..name.len() {
+    let c = name.byte(i)
+    if c <= 32 or c == 37 or c > 126 {
+      out.push(37)
+      out.append(name.slice(i, i + 1).hex().to_bytes())
+    } else {
+      out.push(c)
+    }
+  }
+  out.to_bytes().to_string_lossy()
+}
+
+// The bytes as a connection gives them: `size` at a time at most.
+fn pieces(data: Bytes, size: Int) -> fn(Int) -> Bytes?! {
+  let at = shared.number(0)
+  fn(count: Int) -> Bytes?! {
+    let from = at.get()
+    let most = count < size ? count : size
+    let to = from + most < data.len() ? from + most : data.len()
+    if from == to {
+      return none
+    }
+    let _ = at.set(to)
+    data.slice(from, to)
+  }
+}
+
+// ================================================================ damage
+
+// The archive with these bytes at `at` of the header at `header`, and its sum made
+// right again: a stranger can write that too.
+fn patched(data: Bytes, header: Int, at: Int, text: String) -> Bytes {
+  var b = data.to_list()
+  let new = text.to_bytes()
+  for i in 0..new.len() {
+    b[header + at + i] = new.byte(i)
+  }
+  summed(b, header).to_bytes()
+}
+
+fn summed(data: List[Byte], header: Int) -> List[Byte] {
+  var b = data
+  var sum = 256
+  for i in 0..512 {
+    sum += i >= 148 and i < 156 ? 0 : b[header + i]
+  }
+  for i in 0..6 {
+    b[header + 153 - i] = 48 + (sum >> 3 * i & 7)
+  }
+  b[header + 154] = 0
+  b[header + 155] = 32
+  b
+}
+
+// One header with this flag and these contents, without an end.
+fn one(flag: String, name: String, contents: String) -> Bytes {
+  var b: List[Byte] = List.filled(512, 0)
+  b.append(contents.to_bytes())
+  let zeros: List[Byte] = List.filled((512 - contents.len() % 512) % 512, 0)
+  b.append(zeros.to_bytes())
+  var out = patched(b.to_bytes(), 0, 0, name)
+  out = patched(out, 0, 156, flag)
+  out = patched(out, 0, 257, "ustar\000")
+  patched(out, 0, 124, octal(contents.len(), 11))
+}
+
+fn octal(n: Int, digits: Int) -> String {
+  var out = ""
+  for i in 0..digits {
+    out = "{n >> 3 * i & 7}{out}"
+  }
+  out
+}
+
+// A record of PAX.
+fn record(key: String, value: String) -> String {
+  let rest = key.len() + value.len() + 3
+  let size = rest + "{rest + "{rest}".len()}".len()
+  "{size} {key}={value}\n"
+}
+
+fn ending() -> Bytes {
+  let zeros: List[Byte] = List.filled(1_024, 0)
+  zeros.to_bytes()
+}
+
+// A number from `low` to `high`, from the seed of the test (`binx test --seed 7`).
+fn dice(low: Int, high: Int) -> Int {
+  low + (crypto.random_bytes(8).int64_le(0) & 0xFFFFFFFFFFFF) % (high - low + 1)
+}

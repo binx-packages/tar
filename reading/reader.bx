@@ -1,0 +1,336 @@
+/*
+  reader: an archive of any size, one entry after the other, from a file or a
+  connection. It keeps some headers in memory, and never a whole archive.
+
+    var archive = tar.stream(file.read_block)
+    while true {
+      archive = archive.next()
+      let e = match archive.entry {
+        some(e) -> e
+        none -> break
+      }
+      ...
+    }
+
+  A reader is a value, like everything in BinX: each call gives the next one.
+*/
+
+import blocks.numbers
+import entries.entry.{Entry, Record}
+import reading.archive
+import reading.look.{Globals, Window}
+import reading.settings.{Reading}
+
+// How many bytes the source is asked for at least.
+let PIECE = 65_536
+
+type Reader {
+  // The entry that was found by `next`: none at the end of the archive.
+  entry: Entry? = none
+
+  // What `read` and `rest` gave: empty at the end of the entry.
+  part: Bytes
+
+  // Where in the file `part` starts.
+  part_at: Int = 0
+
+  private source: fn(Int) -> Bytes?!
+  private jump: (fn(Int) -> !)? = none
+  private how: Reading
+
+  // The bytes that were read and not used yet, from `at`; `start` is where in the
+  // archive the first one is.
+  private data: Bytes
+  private at: Int = 0
+  private start: Int = 0
+  private ended: Bool = false
+  private over: Bool = false
+
+  // Of the entry: its name, the bytes that the archive still has of it, how many come after
+  // them up to the next header, how far it was read, and in which of its parts.
+  private name: String = ""
+  private left: Int = 0
+  private pad: Int = 0
+  private done: Int = 0
+  private index: Int = 0
+
+  private globals_: Globals = Globals()
+  private entries: Int = 0
+  private total: Int = 0
+
+  // What PAX said of all entries so far.
+  fn globals(self) -> List[Record] {
+    self.globals_.all
+  }
+
+  // Skips bytes of the source without reading them, for a file that isn't packed:
+  // `fn(count) => file.seek(file.position() + count)`. Then a list of what is in a
+  // large archive takes no time.
+  fn skipping(self, jump: fn(Int) -> !) -> Reader {
+    var r = self
+    r.jump = jump
+    r
+  }
+
+  // Goes to the next entry, whether this one was read or not.
+  fn next(self) -> Reader! {
+    var r = self
+    let skip = r.left + r.pad
+    if skip <= r.data.len() - r.at {
+      r.at += skip
+      r.left = 0
+      r.pad = 0
+    } else {
+      r = r.after_entry()
+    }
+    r.entry = none
+    r.part = nothing()
+    r.part_at = 0
+    while not r.over {
+      let found = look.next(Window(r.data, r.at, r.start, r.ended), r.globals_, r.how)
+      if found.need > 0 {
+        r = r.filled(found.need)
+        continue
+      }
+      r.at = found.next
+      r.over = found.end
+      match found.entry {
+        some(e) -> {
+          r.entries += 1
+          r.total += e.size
+          archive.counted(r.entries, r.total, r.how)
+          r.entry = e
+          r.name = e.name
+          r.left = e.stored
+          r.pad = numbers.padding(e.data_at + e.stored)
+          r.done = 0
+          r.index = 0
+          break
+        }
+        none -> {
+          if not found.end {
+            r.globals_ = found.globals
+          }
+        }
+      }
+    }
+    r
+  }
+
+  // The next bytes of the entry, up to `count`, in `part`. There can be fewer; there
+  // are none at its end.
+  fn read(self, count: Int) -> Reader! {
+    let e = self.current()
+    let left = e.size - self.done
+    let size = count < left ? count : left
+    let hole = self.hole(e)
+    if hole == 0 or size <= 0 {
+      return self.read_data(count)
+    }
+    var r = self
+    r.part_at = r.done
+    r.part = archive.zeros(hole < size ? hole : size)
+    r.done += r.part.len()
+    r
+  }
+
+  // The same, without the zeros of a file with holes: `part_at` says where the bytes
+  // belong. For an ordinary file it's what `read` does.
+  fn read_data(self, count: Int) -> Reader! {
+    let e = self.current()
+    var r = self
+    r.done += self.hole(e)
+    var most = r.left
+    match e.parts {
+      some(parts) -> {
+        if r.index < parts.len() {
+          most = parts[r.index].at + parts[r.index].size - r.done
+        }
+      }
+      none -> {}
+    }
+    r = r.taken(count < most ? count : most)
+    r.part_at = r.done
+    r.done += r.part.len()
+    match e.parts {
+      some(parts) -> {
+        if r.index < parts.len() and r.done == parts[r.index].at + parts[r.index].size {
+          r.index += 1
+        }
+      }
+      none -> {}
+    }
+    r
+  }
+
+  // Everything that is left of the entry, in `part`.
+  fn rest(self) -> Reader! {
+    let e = self.current()
+    let left = e.size - self.done
+    if settings.over(left, self.how.memory) {
+      return settings.too_much("memory", "\"{e.name}\" has {left} bytes", self.how.memory)
+    }
+    if self.left == left and left <= self.data.len() - self.at {
+      // All of it is here, and it has no holes.
+      var all = self
+      all.part = self.data.slice(self.at, self.at + left)
+      all.part_at = self.done
+      all.at += left
+      all.left = 0
+      all.done = e.size
+      return all
+    }
+    var r = self.read(left)
+    let from = r.part_at
+    if r.done < e.size {
+      var all = r.part.to_list()
+      while r.done < e.size {
+        r = r.read(e.size - r.done)
+        all.append(r.part)
+      }
+      r.part = all.to_bytes()
+      r.part_at = from
+    }
+    r
+  }
+
+  private fn current(self) -> Entry! {
+    match self.entry {
+      some(e) -> e
+      none -> Invalid("there is no entry to read: call `next` first")
+    }
+  }
+
+  // How many zeros come next: none in the middle of a part.
+  private fn hole(self, e: Entry) -> Int {
+    match e.parts {
+      some(parts) -> {
+        let next = self.index < parts.len() ? parts[self.index].at : e.size
+        next > self.done ? next - self.done : 0
+      }
+      none -> 0
+    }
+  }
+
+  // ------------------------------------------------ bytes
+
+  // Up to `count` of the bytes that the archive has of the entry, in `part`.
+  private fn taken(self, count: Int) -> Reader! {
+    var r = self
+    r.part = nothing()
+    if count <= 0 {
+      return r
+    }
+    if r.at == r.data.len() {
+      r = r.more(count)
+      if r.data.len() == 0 {
+        return r.cut()
+      }
+    }
+    let have = r.data.len() - r.at
+    let size = have < count ? have : count
+    r.part = r.data.slice(r.at, r.at + size)
+    r.at += size
+    r.left -= size
+    r
+  }
+
+  // Asks the source for `count` bytes at least, now that none are left.
+  private fn more(self, count: Int) -> Reader! {
+    var r = self
+    r.start += r.at
+    r.at = 0
+    r.data = nothing()
+    match self.source(count > PIECE ? count : PIECE)? {
+      some(data) -> r.data = data
+      none -> {}
+    }
+    r.ended = r.data.len() == 0
+    r
+  }
+
+  // Reads until there are `need` bytes from `at`, or no more.
+  private fn filled(self, need: Int) -> Reader! {
+    let first = self.data.slice(self.at, self.data.len())
+    var r = self.more(need > 2 * first.len() ? need - first.len() : first.len())
+    if first.len() == 0 and (r.data.len() >= need or r.ended) {
+      if self.start + self.at == 0 {
+        r.not_packed()
+      }
+      return r
+    }
+    var all = first.to_list()
+    while true {
+      all.append(r.data)
+      if all.len() >= need or r.ended {
+        break
+      }
+      // As much again as there is, if the source has it: a long list then takes a few
+      // turns, and a connection that has less doesn't wait for more.
+      r = r.more(need - all.len() > all.len() ? need - all.len() : all.len())
+    }
+    r.start = self.start + self.at
+    r.data = all.to_bytes()
+    if r.start == 0 {
+      r.not_packed()
+    }
+    r
+  }
+
+  private fn not_packed(self) -> ! {
+    let program = settings.packed_with(self.data)
+    if program != "" {
+      let _ = archive.packed(program)?
+    }
+  }
+
+  // Goes past what wasn't read of the entry.
+  private fn after_entry(self) -> Reader! {
+    var r = self
+    var skip = r.left + r.pad
+    while skip > 0 {
+      let have = r.data.len() - r.at
+      if have > 0 {
+        let size = have < skip ? have : skip
+        r.at += size
+        skip -= size
+        continue
+      }
+      match r.jump {
+        some(jump) -> {
+          // The last byte of it is read, or an archive that is cut short would seem whole.
+          if skip > PIECE {
+            let far = skip - r.pad - 1
+            jump(far)
+            r.start += far
+            skip -= far
+          }
+        }
+        none -> {}
+      }
+      r = r.more(1)
+      if r.ended {
+        // The zeros after the last entry may be missing.
+        if skip > r.pad {
+          return r.cut()
+        }
+        break
+      }
+    }
+    r.left = 0
+    r.pad = 0
+    r
+  }
+
+  private fn cut(self) -> Reader! {
+    Invalid("the archive is cut short: \"{self.name}\" ends after it")
+  }
+}
+
+private fn nothing() -> Bytes {
+  "".to_bytes()
+}
+
+fn stream(source: fn(Int) -> Bytes?!, how: Reading) -> Reader {
+  Reader(part: nothing(), source: source, how: how, data: nothing())
+}

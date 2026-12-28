@@ -1,0 +1,358 @@
+/*
+  writer: makes an archive, in memory or straight into a file or a connection.
+
+    var w = tar.writer()
+    w.add_text("orders/laval.csv", "id,total\n1,14.37\n")
+    w.folder("photos")
+    let bytes = w.finish()
+
+  What goes wrong is kept until `finish` or `close`, which give it: what is added
+  after it isn't written.
+*/
+
+import blocks.numbers
+import entries.entry.{Entry, Format, Part, Record}
+import entries.names
+import gzip
+import reading.settings
+import time
+import writing.head
+import writing.plan
+
+type Writing {
+  // "auto" takes the simplest format that has room for the entry.
+  format: Format = entry.Auto
+
+  // Packs the archive, to make a .tar.gz. The level goes from 1, the quickest, to 9,
+  // the smallest.
+  gzip: Bool = false
+  level: Int = 6
+
+  // The date of what has none. A fixed one always gives the same archive.
+  changed: time.Time = entry.START
+
+  // Dates with parts of a second, and the other two dates. They take 1 KB for each
+  // entry.
+  exact_times: Bool = false
+
+  // Lets names be `/etc/hosts` and `../x`. Programs that take care refuse them.
+  any_name: Bool = false
+
+  // How many bytes go out at a time, to a file or a connection. Packed with gzip,
+  // each of these is a part of its own, which programs read as one.
+  piece: Int = 1_048_576
+}
+
+type Writer {
+  // What went wrong first, or none.
+  problem: Error? = none
+
+  private how: Writing
+  private sink: (fn(Bytes) -> !)?
+  private out: List[Byte] = []
+
+  // The entry that `start` began: how many bytes are missing, and how many zeros go
+  // after them.
+  private name: String = ""
+  private left: Int = 0
+  private pad: Int = 0
+
+  // One whose size isn't known: it waits here, with its contents.
+  private waiting: Entry? = none
+  private kept: List[Byte] = []
+
+  // ------------------------------------------------ whole entries
+
+  // A file.
+  var fn add(self, name: String, contents: Bytes) {
+    self.add_entry(Entry(name), contents)
+  }
+
+  var fn add_text(self, name: String, text: String) {
+    self.add_entry(Entry(name), text.to_bytes())
+  }
+
+  var fn folder(self, name: String) {
+    self.add_entry(Entry(name, kind: entry.Folder), "".to_bytes())
+  }
+
+  // A link at `name`, with the path `target` written in it: it's looked for from the
+  // link's own folder.
+  var fn link(self, name: String, target: String) {
+    self.add_entry(Entry(name, kind: entry.Link, target: target), "".to_bytes())
+  }
+
+  // A second name for the file `first`, which is in the archive already.
+  var fn hard_link(self, name: String, first: String) {
+    self.add_entry(Entry(name, kind: entry.HardLink, target: first), "".to_bytes())
+  }
+
+  // An entry with its permissions, dates and all, and its whole contents. Of a file
+  // with `parts`, only what is in them is written.
+  var fn add_entry(self, e: Entry, contents: Bytes) {
+    var full = e
+    full.size = contents.len()
+    self.start(full)
+    match e.parts {
+      some(parts) -> {
+        for p in parts {
+          if p.at < 0 or p.size < 0 or p.size > contents.len() - p.at {
+            break
+          }
+          self.write(contents.slice(p.at, p.at + p.size))
+        }
+      }
+      none -> self.write(contents)
+    }
+  }
+
+  // What is said of all the entries that come after this: `comment`, or a date for
+  // all of them. Not every program looks at it.
+  var fn globals(self, all: List[Record]) {
+    self.end_entry()
+    match self.problem {
+      some(_) -> return
+      none -> {}
+    }
+    match head.globals(all) {
+      ok(bytes) -> self.put(bytes)
+      err(e) -> self.problem = e
+    }
+  }
+
+  // ------------------------------------------------ in pieces
+
+  // Begins an entry, whose contents come with `write`. With `size: -1` they're kept
+  // in memory until they end, because their size goes before them. Of a file with
+  // `parts`, `write` takes the bytes in them and no others.
+  var fn start(self, e: Entry) {
+    self.end_entry()
+    self.name = e.name
+    if e.size < 0 and e.is_file() {
+      self.waiting = e
+      return
+    }
+    self.begin(e)
+  }
+
+  var fn write(self, contents: Bytes) {
+    match self.problem {
+      some(_) -> return
+      none -> {}
+    }
+    match self.waiting {
+      some(_) -> {
+        self.kept.append(contents)
+        return
+      }
+      none -> {}
+    }
+    if contents.len() > self.left {
+      self.fail("\"{self.name}\" has more contents than its size says")
+      return
+    }
+    self.left -= contents.len()
+    self.put(contents)
+  }
+
+  private var fn begin(self, e: Entry) {
+    match self.problem {
+      some(_) -> return
+      none -> {}
+    }
+    match prepared(e, self.how) {
+      ok(ready) -> {
+        self.left = ready.stored
+        self.pad = numbers.padding(ready.stored)
+        self.put(ready.head)
+      }
+      err(e) -> self.fail("\"{self.name}\" can't be written: {e.message}")
+    }
+  }
+
+  private var fn end_entry(self) {
+    match self.waiting {
+      some(e) -> {
+        self.waiting = none
+        let contents = self.kept.to_bytes()
+        self.kept = []
+        var full = e
+        full.size = contents.len()
+        self.begin(full)
+        self.write(contents)
+      }
+      none -> {}
+    }
+    if self.left > 0 {
+      self.fail("\"{self.name}\" ends {self.left} bytes before its size")
+      self.left = 0
+    }
+    if self.pad > 0 {
+      self.put(head.zeros(self.pad))
+      self.pad = 0
+    }
+  }
+
+  private var fn fail(self, why: String) {
+    match self.problem {
+      some(_) -> {}
+      none -> {
+        self.problem = settings.as_error(Invalid(why))
+      }
+    }
+  }
+
+  // ------------------------------------------------ out
+
+  private var fn put(self, bytes: Bytes) {
+    match self.sink {
+      some(sink) -> {
+        if bytes.len() >= self.how.piece and not self.how.gzip {
+          self.flush()
+          self.give(sink, bytes)
+          return
+        }
+        self.out.append(bytes)
+        if self.out.len() >= self.how.piece {
+          self.flush()
+        }
+      }
+      none -> self.out.append(bytes)
+    }
+  }
+
+  private var fn flush(self) {
+    if self.out.len() == 0 {
+      return
+    }
+    let bytes = self.out.to_bytes()
+    self.out = []
+    match self.sink {
+      some(sink) -> self.give(sink, self.how.gzip ? gzip.compress_level(bytes, self.how.level) : bytes)
+      none -> {}
+    }
+  }
+
+  private var fn give(self, sink: fn(Bytes) -> !, bytes: Bytes) {
+    match self.problem {
+      some(_) -> return
+      none -> {}
+    }
+    match sink(bytes) {
+      ok -> {}
+      err(e) -> self.problem = e
+    }
+  }
+
+  // The whole archive, from `tar.writer()`.
+  fn finish(self) -> Bytes! {
+    // What comes last goes into a list of its own: with `out` in two writers, a large
+    // one would be copied once more.
+    var w = self
+    w.out = []
+    w.end()
+    match w.problem {
+      some(e) -> return e
+      none -> {}
+    }
+    let bytes = self.out.to_bytes() + w.out.to_bytes()
+    self.how.gzip ? gzip.compress_level(bytes, self.how.level) : bytes
+  }
+
+  // Ends an archive that goes somewhere. Without this it isn't whole.
+  fn close(self) -> ! {
+    var w = self
+    w.end()
+    w.flush()
+    match w.problem {
+      some(e) -> return e
+      none -> {}
+    }
+  }
+
+  // Two empty blocks.
+  private var fn end(self) {
+    self.end_entry()
+    self.put(head.zeros(2 * numbers.BLOCK))
+  }
+}
+
+private type Ready {
+  head: Bytes
+  stored: Int
+}
+
+// The entry's header, with all that has a default.
+private fn prepared(first: Entry, how: Writing) -> Ready! {
+  var e = first
+  let raw = e.raw()
+  if not how.any_name {
+    let problem = names.problem(raw)
+    if problem != "" {
+      return Invalid(problem)
+    }
+  }
+  let is_link = e.kind == entry.Link or e.kind == entry.HardLink
+  if is_link and e.raw_target().len() == 0 {
+    return Invalid("it's a link to nothing")
+  }
+  let has_contents = e.is_file() or e.kind == entry.Other
+  if not has_contents {
+    if e.size > 0 {
+      return Invalid("a {e.kind} has no contents")
+    }
+    e.size = 0
+  }
+  if raw.len() > 0 and raw.byte(raw.len() - 1) == 47 and not e.is_folder() {
+    return Invalid("only a folder's name ends with a /")
+  }
+  if e.kind == entry.Other and (e.flag < 65 or e.flag > 90 or e.flag >= 75 and e.flag <= 77 or e.flag == 83) {
+    return Invalid("no program knows this kind")
+  }
+  if e.mode < 0 {
+    e.mode = match e.kind {
+      Folder -> 493
+      Link -> 511
+      _ -> 420
+    }
+  }
+  e.mode = e.mode & 4_095
+  if e.changed == entry.START {
+    e.changed = how.changed
+  }
+  var stored = e.size
+  match e.parts {
+    some(parts) -> {
+      if not e.is_file() {
+        return Invalid("only a file has parts")
+      }
+      stored = checked(parts, e.size)
+    }
+    none -> {}
+  }
+  let name = e.is_folder() and raw.byte(raw.len() - 1) != 47 ? raw + "/".to_bytes() : raw
+  let p = plan.of(e, name, stored, how.format, how.exact_times)
+  Ready(head.of(e, name, stored, p), stored)
+}
+
+// How many bytes are in the parts. Programs read them as whole blocks, so each starts
+// where a block does, and only the last one may end elsewhere.
+private fn checked(parts: List[Part], size: Int) -> Int! {
+  var end = 0
+  var sum = 0
+  for p in parts {
+    if p.at < end or p.size <= 0 or p.size > size - p.at {
+      return Invalid("its parts aren't in order, or go beyond its {size} bytes")
+    }
+    end = p.at + p.size
+    if p.at % numbers.BLOCK != 0 or p.size % numbers.BLOCK != 0 and end != size {
+      return Invalid("its parts don't start and end at multiples of {numbers.BLOCK} bytes")
+    }
+    sum += p.size
+  }
+  sum
+}
+
+fn writer(how: Writing, sink: (fn(Bytes) -> !)?) -> Writer {
+  Writer(how: how, sink: sink)
+}

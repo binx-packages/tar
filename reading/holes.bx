@@ -1,0 +1,210 @@
+/*
+  holes: files with parts that were never written, like the disk of a virtual
+  machine. The archive has a list of the parts with something in them, and only
+  those. There are four ways to write that list:
+
+    GNU       in the header itself (4 parts), then in blocks of 21 after it
+    PAX 0.0   a record for each number
+    PAX 0.1   one record with all of them: "0,512,8192,512"
+    PAX 1.0   at the start of the contents, a number on each line
+*/
+
+import blocks.numbers
+import blocks.records
+import entries.entry.{Entry, Part, Record}
+import reading.settings
+
+// What was read of the list. `need`: how many bytes from its start it takes to go on.
+type Holes {
+  parts: List[Part] = []
+  next: Int // where what comes after the list starts, or what was read of it ends
+  need: Int = 0
+}
+
+let IN_HEADER = 386
+let MORE = 482
+let REAL_SIZE = 483
+
+// ================================================================ GNU
+
+// The list of the header at `at`, and of the blocks after it.
+fn of_gnu(b: Bytes, at: Int) -> Holes {
+  var parts: List[Part] = []
+  var one = at + IN_HEADER
+  var left = 4
+  var flag = at + MORE
+  var next = at + numbers.BLOCK
+  while true {
+    // A part that starts with a 0 byte ends the list of this block.
+    if left > 0 and b.byte(one) != 0 {
+      parts.push(Part(numbers.number(b, one, 12), numbers.number(b, one + 12, 12)))
+      one += 24
+      left -= 1
+      continue
+    }
+    if b.byte(flag) == 0 {
+      break
+    }
+    if next + numbers.BLOCK > b.len() {
+      return Holes(next: next, need: next + numbers.BLOCK - at)
+    }
+    one = next
+    left = 21
+    flag = next + 504
+    next += numbers.BLOCK
+  }
+  Holes(parts, next)
+}
+
+// ================================================================ PAX
+
+// Which of them these records are: "" when the file has no holes.
+fn version(all: List[Record]) -> String {
+  let major = text(all, "GNU.sparse.major")
+  let minor = text(all, "GNU.sparse.minor")
+  if major == "1" and minor == "0" {
+    return "1.0"
+  }
+  if major == "0" and (minor == "0" or minor == "1") {
+    return "0"
+  }
+  if major != "" or minor != "" {
+    return ""
+  }
+  text(all, "GNU.sparse.map") != "" or text(all, "GNU.sparse.offset") != "" ? "0" : ""
+}
+
+private fn text(all: List[Record], key: String) -> String {
+  match entry.find(all, key) {
+    some(r) -> r.text()
+    none -> ""
+  }
+}
+
+// The size of the file, when the records say it.
+fn real_size(all: List[Record]) -> Int? {
+  let said = text(all, "GNU.sparse.size") ?: text(all, "GNU.sparse.realsize")
+  said == "" ? none : records.decimal(said.to_bytes())
+}
+
+// 0.0 and 0.1. The contents start at `next`.
+fn of_records(all: List[Record], next: Int) -> Holes! {
+  var found: List[Int] = []
+  for r in all {
+    match r.key {
+      "GNU.sparse.offset" -> {
+        if found.len() % 2 != 0 {
+          return wrong()
+        }
+        found.push(records.decimal(r.value))
+      }
+      "GNU.sparse.numbytes" -> {
+        if found.len() % 2 != 1 {
+          return wrong()
+        }
+        found.push(records.decimal(r.value))
+      }
+      _ -> {}
+    }
+  }
+  if found.len() == 0 {
+    found = numbers_in(text(all, "GNU.sparse.map").to_bytes())
+  }
+  if found.len() % 2 != 0 or records.decimal(text(all, "GNU.sparse.numblocks").to_bytes()) != found.len() / 2 {
+    return wrong()
+  }
+  Holes(pairs(found, 0), next)
+}
+
+private fn numbers_in(b: Bytes) -> List[Int] {
+  var out: List[Int] = []
+  var at = 0
+  while at < b.len() {
+    let end = records.next_byte(b, at, b.len(), 44)
+    out.push(records.decimal(b.slice(at, end)))
+    at = end + 1
+  }
+  out
+}
+
+// 1.0: the contents start at `at`, and `stored` bytes are there.
+fn of_contents(b: Bytes, at: Int, stored: Int) -> Holes! {
+  let have = b.len() < at + stored ? b.len() : at + stored
+  var found: List[Int] = []
+  var want = 1
+  var i = at
+  while found.len() < want {
+    let end = records.next_byte(b, i, have, 10)
+    if end == have {
+      if have == at + stored {
+        return Invalid("the list of its parts doesn't end")
+      }
+      let more = (have - at) * 2 + numbers.BLOCK
+      return Holes(next: have, need: more < stored ? more : stored)
+    }
+    let n = records.decimal(b.slice(i, end))
+    if n < 0 or found.len() == 0 and n > stored {
+      return wrong()
+    }
+    if found.len() == 0 {
+      want = 1 + 2 * n
+    }
+    found.push(n)
+    i = end + 1
+  }
+  let next = i + numbers.padding(i - at)
+  if next > at + stored {
+    return Invalid("the list of its parts doesn't end")
+  }
+  next > b.len() ? Holes(next: next, need: next - at) : Holes(pairs(found, 1), next)
+}
+
+private fn pairs(found: List[Int], from: Int) -> List[Part] {
+  var parts: List[Part] = []
+  var i = from
+  while i + 1 < found.len() {
+    parts.push(Part(found[i], found[i + 1]))
+    i += 2
+  }
+  parts
+}
+
+// ================================================================ checks
+
+// The parts in their order, without empty ones: they may not go back, nor beyond
+// the end of the file, and together they are what the archive has.
+fn checked(parts: List[Part], size: Int, stored: Int) -> List[Part]! {
+  var out: List[Part] = []
+  var end = 0
+  var sum = 0
+  if size < 0 {
+    return wrong()
+  }
+  for p in parts {
+    if p.at < end or p.size < 0 or p.size > size - p.at {
+      return wrong()
+    }
+    end = p.at + p.size
+    sum += p.size
+    if p.size > 0 {
+      out.push(p)
+    }
+  }
+  if sum != stored {
+    return Invalid("the parts of the file have {sum} bytes, and the archive {stored}")
+  }
+  out
+}
+
+private fn wrong() -> Error {
+  settings.as_error(Invalid("the list of the parts of the file is damaged"))
+}
+
+// What the list says of an entry: its size and its parts.
+fn on(e: Entry, parts: List[Part], size: Int, stored: Int) -> Entry! {
+  var out = e
+  out.parts = checked(parts, size, stored)
+  out.size = size
+  out.stored = stored
+  out
+}

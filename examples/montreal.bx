@@ -1,0 +1,34 @@
+/*
+  A bagel shop in Montreal packs its orders of the week, and looks into what a
+  supplier sent: binx run montreal.bx
+*/
+
+import tar
+import time
+
+fn main() -> ! {
+  // What goes to the accountant, as a .tar.gz.
+  var w = tar.writer_with(tar.Writing(gzip: true, changed: time.from_unix(1_790_000_000)))
+  w.add_text("orders/laval.csv", "id,total\n1,14.37\n")
+  w.add_text("orders/montréal.csv", "id,total\n2,86.23\n")
+  w.link("orders/latest.csv", "montréal.csv")
+  let packed = w.finish()
+
+  let archive = tar.open(packed)
+  for e in archive.entries {
+    print("{e.kind} {e.permissions()} {e.name} ({e.size} bytes)")
+  }
+  print(archive.read_text("orders/laval.csv"))
+
+  // Who wrote this one wants to write over a file of ours.
+  var evil = tar.writer_with(tar.Writing(any_name: true))
+  evil.add_text("../../.ssh/authorized_keys", "ssh-ed25519 AAAA")
+  evil.link("photos", "/etc")
+  evil.add_text("prices.csv", "sesame,1.15\n")
+  for e in tar.open(evil.finish()).entries {
+    match e.place() {
+      some(path) -> print("{path}: {e.stays_inside() ? "fine" : "a link that leaves the folder"}")
+      none -> print("{e.name}: not in this folder")
+    }
+  }
+}

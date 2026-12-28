@@ -1,0 +1,120 @@
+/*
+  names: which names may be used inside a folder. Nothing here looks at a disk.
+
+  A name that comes from somebody else can be `/etc/passwd` or `../../.ssh/keys`,
+  and a link can lead there, so that a file written through it lands there too.
+*/
+
+let SLASH = 47
+let DOT = 46
+
+// Why a name can't be used inside a folder: "" when it can.
+fn problem(name: Bytes) -> String {
+  if name.len() == 0 {
+    return "it's empty"
+  }
+  if name.byte(0) == SLASH {
+    return "it starts at the top of the disk"
+  }
+  if has_zero(name) {
+    return "it has a 0 byte"
+  }
+  ups(name) != 0 ? "it leaves the folder with \"..\"" : ""
+}
+
+fn has_zero(path: Bytes) -> Bool {
+  for i in 0..path.len() {
+    if path.byte(i) == 0 {
+      return true
+    }
+  }
+  false
+}
+
+// How many `..` are at the start of a path: -1 when there is one further on, whose
+// meaning depends on whether what comes before it is a link.
+private fn ups(path: Bytes) -> Int {
+  var count = 0
+  var normal = false
+  var at = 0
+  while at < path.len() {
+    let end = part_end(path, at)
+    if is_up(path, at, end) {
+      if normal {
+        return -1
+      }
+      count += 1
+    } else if not is_nothing(path, at, end) {
+      normal = true
+    }
+    at = end + 1
+  }
+  count
+}
+
+private fn part_end(path: Bytes, from: Int) -> Int {
+  var i = from
+  while i < path.len() and path.byte(i) != SLASH {
+    i += 1
+  }
+  i
+}
+
+private fn is_up(path: Bytes, at: Int, end: Int) -> Bool {
+  end - at == 2 and path.byte(at) == DOT and path.byte(at + 1) == DOT
+}
+
+// "" and ".", which say nothing.
+private fn is_nothing(path: Bytes, at: Int, end: Int) -> Bool {
+  end == at or end - at == 1 and path.byte(at) == DOT
+}
+
+// The path without `.`, and with one `/` between its parts: none when it may not be
+// used inside a folder, "" for the folder itself.
+fn clean(name: Bytes) -> Bytes? {
+  if problem(name) != "" {
+    return none
+  }
+  var out: List[Byte] = []
+  var at = 0
+  while at < name.len() {
+    let end = part_end(name, at)
+    if not is_nothing(name, at, end) {
+      if out.len() > 0 {
+        out.push(SLASH)
+      }
+      out.append(name.slice(at, end))
+    }
+    at = end + 1
+  }
+  out.to_bytes()
+}
+
+// The same for a name that is text.
+fn place(name: String) -> String? {
+  match clean(name.to_bytes()) {
+    some(path) -> path.to_string_lossy()
+    none -> none
+  }
+}
+
+/*
+  Whether a link at `name` leads to something in the same folder, whatever the other
+  links there are. It may go up at its start, as far as it is deep, and never later:
+  `a/../../x` is inside as long as `a` is a folder, and outside when `a` is a link to
+  one that isn't as deep.
+*/
+fn link_stays(name: Bytes, target: Bytes) -> Bool {
+  let path = clean(name) ?? "".to_bytes()
+  if path.len() == 0 or target.len() == 0 or target.byte(0) == SLASH {
+    return false
+  }
+  var depth = 0
+  for i in 0..path.len() {
+    if path.byte(i) == SLASH {
+      depth += 1
+    }
+  }
+  let up = ups(target)
+  up >= 0 and up <= depth and not has_zero(target)
+}

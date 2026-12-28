@@ -1,0 +1,8 @@
+[package]
+name = "tarbench"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+flate2 = "1.2"
+tar = "0.4.47"

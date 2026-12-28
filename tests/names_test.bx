@@ -1,0 +1,70 @@
+/*
+  Which names and links stay inside a folder.
+*/
+
+import tar
+
+private fn link(name: String, target: String) -> Bool {
+  tar.Entry(name, kind: tar.Link, target: target).stays_inside()
+}
+
+fn test_the_place_of_a_name() {
+  for pair in [
+    ["orders/laval.csv", "orders/laval.csv"],
+    ["./orders//laval.csv", "orders/laval.csv"],
+    ["a/./b/", "a/b"],
+    [".", ""],
+    ["...", "..."],
+    ["..a/b..", "..a/b.."],
+    ["été/日本", "été/日本"]
+  ] {
+    assert_eq(tar.Entry(pair[0]).place(), pair[1])
+  }
+  for name in ["", "/", "/etc/hosts", "../x", "a/../b", "a/..", "..", "./../x", "a\0b"] {
+    assert_eq(tar.Entry(name).place() ?? "outside", "outside")
+  }
+}
+
+fn test_a_link_goes_up_only_as_far_as_it_is_deep() {
+  assert(link("a", "b"))
+  assert(link("a", "b/c.txt"))
+  assert(link("a/b", "../c"))
+  assert(link("a/b/c", "../../d"))
+  assert(link("./a//b", ".././c"))
+  assert(link("a", "."))
+
+  assert(not link("a", "../b"))
+  assert(not link("a/b", "../../c"))
+  assert(not link("a", "/etc/hosts"))
+  assert(not link("a", ""))
+  assert(not link("a", "b\0c"))
+
+  // The name itself is outside.
+  assert(not link("../a", "b"))
+  assert(not link(".", "b"))
+
+  // Up again after going down: where that is depends on whether `b` is a link.
+  assert(not link("a/c/d", "b/../e"))
+}
+
+fn test_the_other_kinds() {
+  assert(tar.Entry("a", kind: tar.HardLink, target: "b/c").stays_inside())
+  assert(not tar.Entry("a", kind: tar.HardLink, target: "../c").stays_inside())
+  assert(not tar.Entry("a", kind: tar.HardLink, target: "/etc/passwd").stays_inside())
+  assert(tar.Entry("a").stays_inside())
+  assert(tar.Entry("a", kind: tar.Folder).stays_inside())
+}
+
+fn test_permissions() -> ! {
+  assert_eq(tar.mode("644"), 420)
+  assert_eq(tar.mode("4755"), 2_541)
+  assert_eq(tar.mode("000"), 0)
+  assert_eq(tar.Entry("a", mode: tar.mode("750")).permissions(), "750")
+  assert_eq(tar.Entry("a", mode: tar.mode("1007")).permissions(), "1007")
+  for text in ["", "7", "77", "888", "77777", "7777777777777777777777777777", "u+x", "-644", "6é4"] {
+    match tar.mode(text) {
+      ok(_) -> panic("{text} was taken")
+      err(e) -> assert(e.message.contains("isn't a permission"))
+    }
+  }
+}
