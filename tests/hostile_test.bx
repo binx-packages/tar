@@ -254,6 +254,16 @@ fn test_a_list_of_parts_without_an_end() -> ! {
   expect(one("S", "a", "x") + ending(), "only the program star knows")
 }
 
+// GNU's place for two times, where an old Go wrote the start of a long name: letters are
+// a name there, and anything else is neither.
+fn test_a_name_in_the_place_of_times() -> ! {
+  let gnu = patched(one("0", "a.txt", "x"), 0, 257, "ustar  \0")
+  for wanted in [["Laval", "Laval/a.txt"], ["Lévis", "a.txt"], ["", "a.txt"]] {
+    let archive = tar.open(patched(gnu, 0, 345, wanted[0]) + ending())?
+    assert_eq(archive.read_text(wanted[1])?, "x")
+  }
+}
+
 // ================================================================ random damage
 
 // The same damage again: binx test tests/hostile_test.bx --seed 7
