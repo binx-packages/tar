@@ -1,6 +1,6 @@
 # tar
 
-Archives of files and folders (`.tar`, `.tar.gz`), read and written, for [BinX](https://binx-lang.org). In memory or as a stream: it looks at no disk and asks for no permission. In PHP this is `PharData`.
+Archives of files and folders (`.tar`, `.tar.gz`), read and written, for [BinX](https://binx-lang.org). In memory or as a stream: it looks at no disk and asks for no permission.
 
 ```binx
 import tar
